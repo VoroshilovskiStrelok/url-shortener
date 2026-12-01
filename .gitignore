@@ -8,3 +8,4 @@ storage/*.db
 storage/*.db-journal
 *.dump
 *.csvconfig/local.yaml
+config/local.yaml
