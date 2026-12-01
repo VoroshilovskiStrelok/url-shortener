@@ -1,44 +1,81 @@
 package config
 
 import (
-	"log"
-	"os"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/ilyakaznacheev/cleanenv"
+	"github.com/joho/godotenv"
 )
 
+// Config — вся конфигурация приложения.
+//
+// Источник значений — переменные окружения. На сервере их подставляет systemd
+// (EnvironmentFile=/opt/petproject/.env), при локальном запуске файл .env читается
+// из рабочего каталога. Секретов в коде и в yaml-файлах внутри репозитория нет.
 type Config struct {
-	Env         string `yaml:"env" env-default:"local"`
-	StoragePath string `yaml:"storage_path" env-required:"true"`
-	HTTPServer  `yaml:"http_server"`
+	Env string `env:"ENV" env-default:"local"`
+
+	// --- PostgreSQL ---
+	DatabaseURL string `env:"DATABASE_URL" env-required:"true"`
+	DBMaxConns  int32  `env:"DB_MAX_CONNS" env-default:"8"`
+
+	// --- Redis ---
+	RedisAddr     string `env:"REDIS_ADDR" env-default:"127.0.0.1:6379"`
+	RedisPassword string `env:"REDIS_PASSWORD"`
+	RedisDB       int    `env:"REDIS_DB" env-default:"0"`
+
+	// --- HTTP ---
+	HTTPAddr        string        `env:"HTTP_ADDR" env-default:"127.0.0.1:8000"`
+	ReadTimeout     time.Duration `env:"HTTP_READ_TIMEOUT" env-default:"5s"`
+	WriteTimeout    time.Duration `env:"HTTP_WRITE_TIMEOUT" env-default:"10s"`
+	IdleTimeout     time.Duration `env:"HTTP_IDLE_TIMEOUT" env-default:"60s"`
+	ShutdownTimeout time.Duration `env:"HTTP_SHUTDOWN_TIMEOUT" env-default:"15s"`
+
+	// BasicAuth для изменяющих запросов (POST/DELETE).
+	// Если HTTPUser пуст — аутентификация выключена (локальная отладка).
+	HTTPUser     string `env:"HTTP_USER"`
+	HTTPPassword string `env:"HTTP_PASSWORD"`
+
+	// --- Кэш и логи ---
+	CacheTTL time.Duration `env:"CACHE_TTL" env-default:"300s"`
+	LogLevel string        `env:"LOG_LEVEL" env-default:"info"`
 }
 
-type HTTPServer struct {
-	Address     string        `yaml:"address" env-default:"localhost:8080"`
-	Timeout     time.Duration `yaml:"timeout" env-default:"4s"`
-	IdleTimeout time.Duration `yaml:"idle_timeout" env-default:"60s"`
-	User        string        `yaml:"user" env-required:"true"`
-	Password    string        `yaml:"password" env-required:"true" env:"HTTP_SERVER_PASSWORD"`
-}
-
-func MustLoad() *Config {
-	configPath := os.Getenv("CONFIG_PATH")
-	if configPath == "" {
-		log.Fatal("CONFIG_PATH is not set")
-	}
-
-	// check if file exists
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		log.Fatalf("config file does not exist: %s", configPath)
+// Load читает .env (если есть) и переменные окружения.
+func Load() (*Config, error) {
+	// Отсутствие .env — нормальная ситуация на сервере, где переменные даёт systemd.
+	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("load .env: %w", err)
 	}
 
 	var cfg Config
-
-	if err := cleanenv.ReadConfig(configPath, &cfg); err != nil {
-		log.Fatalf("cannot read config: %s", err)
+	if err := cleanenv.ReadEnv(&cfg); err != nil {
+		return nil, fmt.Errorf("read env config: %w", err)
 	}
 
-	return &cfg
+	return &cfg, nil
+}
 
+// SlogLevel переводит строковый уровень логирования в slog.Level.
+func (c *Config) SlogLevel() slog.Level {
+	switch strings.ToLower(c.LogLevel) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+// AuthEnabled сообщает, надо ли включать BasicAuth на изменяющих эндпоинтах.
+func (c *Config) AuthEnabled() bool {
+	return c.HTTPUser != ""
 }
