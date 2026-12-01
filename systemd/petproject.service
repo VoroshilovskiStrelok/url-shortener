@@ -1,0 +1,62 @@
+[Unit]
+Description=Pet Project API (Go url-shortener)
+Documentation=file:/opt/petproject/app/RUNBOOK.md
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=appsvc
+Group=appsvc
+WorkingDirectory=/opt/petproject/app
+EnvironmentFile=/opt/petproject/.env
+
+# Дешёвая проверка до старта: нет или не исполняем бинарник — падаем сразу и внятно
+ExecStartPre=/usr/bin/test -x /opt/petproject/app/url-shortener
+# Абсолютный путь обязателен: systemd не использует PATH из /etc/environment
+ExecStart=/opt/petproject/app/url-shortener
+
+Restart=always
+RestartSec=5
+TimeoutStartSec=30
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# --- Лимиты ресурсов (cgroups v2) ---
+MemoryHigh=256M
+MemoryMax=384M
+MemorySwapMax=0
+TasksMax=64
+CPUQuota=50%
+
+# --- Hardening ---
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+UMask=0077
+ReadWritePaths=/opt/petproject
+RuntimeDirectory=petproject
+RuntimeDirectoryMode=0750
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=petproject
+
+[Install]
+WantedBy=multi-user.target

@@ -5,87 +5,82 @@
 
 ```yaml
 layer: 2
-step: S5 / S10 — первый запуск приложения против реальных PG и Redis
+step: S6 / S10 — systemd-юнит, hardening и лимиты
 updated: 2026-12-01
 repo: /mnt/storage/PetP-server/url_shortener/url-shortener
 git_branch: main
-code_build: OK (CGO_ENABLED=0, go vet чист, go test ./... — все пакеты OK)
-runtime_verified: НЕТ — приложение ещё ни разу не запускалось (это и есть шаг S5)
+code_build: OK (CGO_ENABLED=0, go vet чист, go test ./... — 6 пакетов OK)
+runtime_verified: ДА (S5, бинарник sha256 c829d99f…)
+last_artifact: bin/url-shortener  # в .gitignore, sha256 c829d99f7236cf61d7d49c15b4390e7dca6ba2e92cc493b8fbb316b2843a31c0
 
 vm:
   name: ubuntuNik
   hypervisor_host: home-jump
   os: Ubuntu 26.04.1 LTS "resolute", kernel 7.0.0-44-generic
-  ip_hostonly: 192.168.56.101          # enp0s8; enp0s3 = NAT
+  ip_hostonly: 192.168.56.101
   user: petprojectubuntu
   sudo: требует пароль -> привилегированные команды выполняет владелец
   access: агент ходит по ключу Ed25519 владельца
-  resources: 5 vCPU, 3.4 GB RAM, 25 GB disk
+  packages_required: [curl, openssl, tmux]
 
 postgresql:
   version: 18
-  cluster: "18 main 5432 online"
   database: urlshortener_db
-  role: urlshortener                   # LOGIN, scram-sha-256
-  listen: 127.0.0.1:5432               # только loopback
+  role: urlshortener                   # scram-sha-256
+  listen: 127.0.0.1:5432
 
 redis:
-  version: 8.0.5                       # пакет 5:8.0.5-1ubuntu0.1, active + enabled
-  listen: "127.0.0.1:6379, [::1]:6379" # только loopback
-  maxmemory: 256mb
-  maxmemory_policy: allkeys-lru
-  persistence: appendonly yes
-  acl:
-    default: off                       # анонимный доступ даёт NOAUTH
-    admin: "~* &* +@all"               # для диагностики
-    urlshortener: "~cache:* +@read +@write +ping +hello +client|setinfo"
-  acl_storage: директива user в /etc/redis/redis.conf (переживает перезапуск)
-  notes: "redis.conf — root:redis 640, приложению не читается; диагностика через --user admin"
+  version: 8.0.5
+  listen: 127.0.0.1:6379
+  maxmemory: 256mb, policy allkeys-lru, appendonly yes
+  acl: "default off; admin ~* +@all; urlshortener ~cache:* +@read +@write +ping +hello +client|setinfo"
 
 env_file:
   path: /opt/petproject/.env
   mode: "600 appsvc:appsvc"
-  size: 223 bytes                      # DATABASE_URL + REDIS_ADDR + REDIS_PASSWORD
-  pending: [HTTP_USER, HTTP_PASSWORD, LOG_LEVEL]   # HTTP_ADDR имеет дефолт в коде
+  contains: [DATABASE_URL, REDIS_ADDR, REDIS_PASSWORD]
+  pending: [HTTP_USER, HTTP_PASSWORD]   # добавить перед systemd-этапом; REDIS_USER имеет дефолт urlshortener в коде
+
+app_runtime:
+  binary: /tmp/url-shortener           # до S6; целевое место /opt/petproject/app/url-shortener
+  verified: "health 200, ready 200, POST 200, GET 302, DELETE 200 -> 404, cache hit 0->1, ключ снят, graceful shutdown"
 ```
 
 ## Закрыто
 
 | Шаг | Что сделано | Проверка |
 |---|---|---|
-| S0 | RUNBOOK v2 + файлы состояния, приведённые к фактической ОС (26.04, PG 18, Redis 8, Nginx 1.28.3) | `RUNBOOK.md`, `docs/*` |
-| S1 | `.gitignore` дополнен; `storage/storage.db` и `local.env` убраны из индекса | `git ls-files` чист |
-| S2 | `pgx/v5` + `pgxpool`, `go-redis/v9`, cache-aside, env-конфиг, `/health` + `/ready`, `DELETE`, graceful shutdown, фикс `%w` | сборка + `go vet` + тесты |
-| S3 | PostgreSQL 18: роль `urlshortener`, БД `urlshortener_db`, `DATABASE_URL` в `.env` | TCP под ролью, только loopback, `scram-sha-256` |
-| S4 | Redis 8.0.5: loopback, `maxmemory 256mb`/`allkeys-lru`, ACL в конфиге (`default off` + `admin` + `urlshortener`), `REDIS_*` в `.env` | `NOPERM` на чужой ключ и `INFO`, `NOAUTH` анонимно, `PONG` после рестарта |
-| — | Удалён дубликат `docs/RUNBOOK.md`; в диагностику добавлен случай `pipefail` + `head` | `9891f69` |
+| S0 | RUNBOOK v2 и файлы состояния, приведённые к фактической ОС | `RUNBOOK.md`, `docs/*` |
+| S1 | `.gitignore`; артефакты и локальные секреты убраны из индекса | `git ls-files` чист |
+| S2 | `pgx/v5`, `go-redis/v9`, cache-aside, env-конфиг, `/health` + `/ready`, `DELETE`, graceful shutdown | сборка, `go vet`, тесты |
+| S3 | PostgreSQL 18, роль `urlshortener`, БД, `DATABASE_URL` в `.env` | TCP под ролью, только loopback |
+| S4 | Redis 8.0.5, loopback, `maxmemory`, ACL в конфиге | `NOPERM`/`NOAUTH`, `PONG` после рестарта |
+| S5 | Первый запуск приложения под `appsvc` против PG и Redis | `/ready` 200, кэш `0 -> 1` попадание, инвалидация, graceful shutdown |
+| — | Исправлены два бага, найденные на S5: фатальный нечитаемый `.env` (`1596dee`) и `WRONGPASS` из-за отсутствия ACL-пользователя в клиенте (`d476f60`) | регрессионные тесты |
 
 ## Отложено по решению владельца
 
 | Что | Почему | Напоминание |
 |---|---|---|
-| `config/local.yaml` с паролем в открытом виде | Владелец: не трогать до реального тестирования | **Предупредить перед первым реальным деплоем**: пароль остаётся в истории git, учётку сменить, файл удалить |
+| `config/local.yaml` с паролем в открытом виде | Владелец: не трогать до реального тестирования | **Предупредить перед публикацией/деплоем**: пароль в истории git, учётку сменить, файл удалить |
 
 ## Дальше
 
 | Шаг | Содержание |
 |---|---|
-| S5 | **Сейчас:** запуск бинарника под `appsvc` против PG и Redis, проверка `/health`, `/ready`, `POST /`, `GET /{alias}`, `DELETE`, попадания в кэш |
-| S6 | `petproject.service`: hardening, лимиты, проверка `kill -9` и cgroup |
+| S6 | **Сейчас:** `petproject.service` — установка бинарника в `/opt/petproject/app`, unit с hardening и лимитами cgroups, `enable --now`, проверка `kill -9` и `/sys/fs/cgroup` |
 | S7 | Nginx: reverse proxy на 127.0.0.1:8000, статика `/static/`, TLS |
-| S8 | `deploy.sh` + `smoke-test.sh` |
+| S8 | `deploy.sh` (атомарная подмена) + `smoke-test.sh` (с учётом BasicAuth) |
 | S9 | Миграция SQLite→PG на снапшоте `acceptance-test` |
 | S10 | Финальная приёмка по DoD (`RUNBOOK.md` §14.4) |
 
 ## Предупреждения для следующей сессии
 
-- **`runtime_verified: НЕТ`.** До завершения S5 нельзя утверждать, что приложение работает
-  с PG и Redis: проверены только компиляция, `go vet`, unit-тесты и сами зависимости.
-- `sudo` на ВМ требует пароль: запуск под `appsvc` и любые привилегированные команды
-  выполняет владелец, агент готовит блоки.
-- `.env` пока без `HTTP_USER`/`HTTP_PASSWORD` — значит, BasicAuth на `POST`/`DELETE` сейчас
-  выключен. Перед systemd-этапом (S6) добавить и перезапустить.
-- `user default off` в Redis: для диагностики нужен `--user admin`, пароль берётся из
-  `/etc/redis/redis.conf` (файл root:redis 640, читается только через `sudo`).
-- Снапшот перед любым риском делает человек. Актуальный снапшот снят 01.12.
+- Перед S6 нужен снапшот: сейчас рабочее состояние PG+Redis нигде не зафиксировано,
+  существующий снапшот снят до их установки.
+- `.env` пока без `HTTP_USER`/`HTTP_PASSWORD` — BasicAuth на `POST`/`DELETE` выключен.
+  Добавить на S6 и проверить, что запросы без креденшелов получают `401`.
+- `sudo` требует пароль: перед блоком `sudo -v`, в фоне только `sudo -n` и `</dev/null`,
+  иначе фоновый `sudo` остановится с `STAT=T` и команда не выполнится.
+- `user default off` в Redis: диагностика только через `--user admin`.
 - Перед реальным деплоем напомнить про `config/local.yaml`.

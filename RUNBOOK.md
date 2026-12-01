@@ -622,7 +622,9 @@ Basic-Auth лежит открытым текстом в `config/local.yaml` (`u
 
 ```bash
 # [VM] — от имени сервисного пользователя, конфиг подхватывается из окружения
-sudo -u appsvc env $(sudo cat /opt/petproject/.env | xargs) /opt/petproject/app/url-shortener
+sudo -v                                                  # заранее: фоновый sudo иначе зависнет
+sudo -n -u appsvc bash -c 'set -a; . /opt/petproject/.env; set +a; exec /opt/petproject/app/url-shortener'
+# В фоне: ... < /dev/null > /tmp/app.log 2>&1 &  — и проверять pgrep -x url-shortener, а не pgrep -f
 ```
 
 В другом терминале:
