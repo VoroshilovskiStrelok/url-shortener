@@ -49,6 +49,8 @@ func run() error {
 	log.Info("starting url-shortener",
 		slog.String("env", cfg.Env),
 		slog.String("addr", cfg.HTTPAddr),
+		// uid в логе: сразу видно, под каким пользователем поднялся процесс
+		slog.Int("uid", os.Getuid()),
 	)
 
 	// Контекст, который отменяется по SIGINT/SIGTERM — сигнал к graceful shutdown.

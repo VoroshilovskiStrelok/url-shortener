@@ -48,8 +48,12 @@ type Config struct {
 
 // Load читает .env (если есть) и переменные окружения.
 func Load() (*Config, error) {
-	// Отсутствие .env — нормальная ситуация на сервере, где переменные даёт systemd.
-	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	// .env — удобство для локального запуска. На сервере переменные приходят из systemd
+	// (EnvironmentFile), поэтому ни отсутствие файла, ни отсутствие прав на него ошибкой
+	// не являются: конфигурация всё равно читается из окружения. Фатальной остаётся
+	// только реальная ошибка разбора файла.
+	if err := godotenv.Load(); err != nil &&
+		!errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
 		return nil, fmt.Errorf("load .env: %w", err)
 	}
 
