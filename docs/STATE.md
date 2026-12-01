@@ -5,7 +5,7 @@
 
 ```yaml
 layer: 2
-step: S8 / S10 — deploy.sh и smoke-test.sh
+step: S9 / S10 — миграция данных SQLite → PostgreSQL
 updated: 2026-12-02
 repo: /mnt/storage/PetP-server/url_shortener/url-shortener
 git_branch: main
@@ -75,9 +75,15 @@ app_runtime:
 
 | Шаг | Содержание |
 |---|---|
-| S8 | **Сейчас:** `deploy.sh` (проверки, бэкап, атомарная подмена, рестарт, smoke-тест) и `smoke-test.sh` (контракт + BasicAuth + опционально кэш и деградация) |
-| S9 | Миграция SQLite→PG. Требует решения: данных в SQLite нет, нужен сид для осмысленной сверки |
+| S8 | `deploy.sh` (проверки, бэкап, атомарная подмена `install`+`mv`, рестарт, smoke-тест) и `smoke-test.sh` (`--insecure` для самоподписанного TLS, `--with-cache`, `--with-degradation`) |
+| S9 | **Сейчас:** миграция SQLite→PG: `sqlite3` на ВМ, источник данных (сид), `scripts/migrate-sqlite-to-pg.sh`, сверка count + контрольной суммы, проверка alias от приложения |
 | S10 | Финальная приёмка по DoD (`RUNBOOK.md` §14.4) |
+
+### Подтверждено по S8
+
+`DEPLOY OK`, ротация бэкапов, откат `install`+`mv`, `SMOKE: PASS`. Независимо: **3** предупреждения кэша,
+все `connection refused` в окне теста деградации (00:20:58–00:21:04), ошибок авторизации в Redis нет,
+прогон `--with-cache` без ошибок — кэш и деградация работают как задумано.
 
 ## Предупреждения для следующей сессии
 
