@@ -1162,33 +1162,33 @@ curl -k https://127.0.0.1/health
 
 **Функциональные**
 
-- [ ] `POST /` создаёт ссылку, `GET /{alias}` отвечает `302` с корректным `Location`
-- [ ] `DELETE /{alias}` удаляет и возвращает `404` на повторный `GET`
-- [ ] `GET /health` не зависит от PG/Redis; `GET /ready` проверяет оба
-- [ ] Данные лежат в PostgreSQL; `GET` обслуживается через cache-aside
-- [ ] Инвалидация кэша на `POST` и `DELETE` подтверждена
+- [x] `POST /` создаёт ссылку, `GET /{alias}` отвечает `302` с корректным `Location`
+- [x] `DELETE /{alias}` удаляет и возвращает `404` на повторный `GET`
+- [x] `GET /health` не зависит от PG/Redis; `GET /ready` проверяет оба
+- [x] Данные лежат в PostgreSQL; `GET` обслуживается через cache-aside
+- [x] Инвалидация кэша на `POST` и `DELETE` подтверждена
 
 **Надёжность и процессы**
 
 - [ ] Graceful shutdown: `systemctl stop` завершает процесс с кодом 0 в пределах `TimeoutStopSec`
-- [ ] `Restart=always` подтверждён через `kill -9` (PID меняется, `NRestarts` растёт)
-- [ ] Лимиты `MemoryMax`/`TasksMax`/`CPUQuota` видны в `/sys/fs/cgroup/...`
-- [ ] `smoke-test.sh` проходит целиком, включая деградацию без Redis
-- [ ] `deploy.sh` выполняет атомарную подмену и сам проверяет результат
+- [x] `Restart=always` подтверждён через `kill -9` (PID меняется, `NRestarts` растёт)
+- [x] Лимиты `MemoryMax`/`TasksMax`/`CPUQuota` видны в `/sys/fs/cgroup/...`
+- [x] `smoke-test.sh` проходит целиком, включая деградацию без Redis
+- [x] `deploy.sh` выполняет атомарную подмену и сам проверяет результат
 
 **Безопасность**
 
-- [ ] Пароли только в `/opt/petproject/.env` (600, `appsvc`), `.env` не в git
-- [ ] В git нет паролей: `config/local.yaml` с `myuser`/`mypass` удалён
-- [ ] `storage/*.db` и `local.env` не отслеживаются git
-- [ ] Наружу открыты только 22/80/443; PG и Redis — только loopback
-- [ ] Процесс работает от `appsvc`, юнит содержит полный набор hardening-флагов
+- [x] Пароли только в `/opt/petproject/.env` (600, `appsvc`), `.env` не в git
+- [x] `config/local.yaml` удалён из репозитория. **Важно:** пароль остаётся в истории git (`git log -- config/local.yaml`) — учётку считать скомпрометированной и сменить
+- [x] `storage/*.db` и `local.env` не отслеживаются git
+- [x] Наружу открыты только 22/80/443; PG и Redis — только loopback
+- [x] Процесс работает от `appsvc`, юнит содержит полный набор hardening-флагов
 
 **Инженерная культура**
 
-- [ ] Есть `docs/STATE.md`, `docs/DECISIONS.md`, `docs/MIGRATION.sqlite-to-pg.md`
-- [ ] Миграция выполнена с верификацией: совпали count и контрольная сумма
-- [ ] Бэкап PG проверен восстановлением, а не только созданием
+- [x] Есть `docs/STATE.md`, `docs/DECISIONS.md`, `docs/MIGRATION.sqlite-to-pg.md`
+- [x] Миграция выполнена с верификацией: совпали count и контрольная сумма
+- [ ] **НЕ ВЫПОЛНЕНО:** бэкап PG проверен восстановлением. Процедура описана (`RUNBOOK.md` §4.5), но `pg_dump`/`pg_restore` на этом стенде ещё не прогонялись
 
 ## 14.5. Итоговая команда «проверить всё»
 
