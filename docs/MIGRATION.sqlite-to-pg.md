@@ -24,7 +24,7 @@
 ```bash
 # [VM: petprojectubuntu@192.168.56.101]
 which sqlite3 || sudo apt install -y sqlite3
-psql -P pager=off --version
+psql --version
 ```
 
 > **Оценка времени.** Процедура занимает 1–2 часа вместе с проверками и откатом в случае
