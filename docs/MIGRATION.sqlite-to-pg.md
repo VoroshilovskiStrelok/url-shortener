@@ -1,6 +1,6 @@
 # Миграция данных: SQLite → PostgreSQL
 
-Пошаговая процедура переноса таблицы `url` из `mattn/go-sqlite3` в PostgreSQL 14
+Пошаговая процедура переноса таблицы `url` из `mattn/go-sqlite3` в PostgreSQL 18
 с обязательной верификацией. Выполняется **только** на снапшоте `acceptance-test`.
 
 Связанные документы: `RUNBOOK.md` (§4 PostgreSQL, §12 миграция, §13 откат), `docs/STATE.md`,

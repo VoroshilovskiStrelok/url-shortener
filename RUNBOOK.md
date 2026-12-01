@@ -1,6 +1,6 @@
 ---
 title: "Пет-проект: url-shortener на Go"
-subtitle: "Runbook v2: Go + PostgreSQL 14 + Redis + Nginx + systemd на Ubuntu 22.04 (VirtualBox). Слой 2"
+subtitle: "Runbook v2: Go + PostgreSQL 18 + Redis 8 + Nginx + systemd на Ubuntu 26.04 LTS (VirtualBox). Слой 2"
 date: "1 декабря 2026"
 lang: ru-RU
 toc: true
@@ -15,7 +15,8 @@ toc-title: "Содержание"
 
 ```yaml
 layer: 2
-stack: Go (pgx/v5, go-redis/v9) + PostgreSQL 14 + Redis + Nginx + systemd
+os: Ubuntu 26.04.1 LTS (resolute), kernel 7.0
+stack: Go (pgx/v5, go-redis/v9) + PostgreSQL 18 + Redis 8 + Nginx + systemd
 repo: VoroshilovskiStrelok/url-shortener
 runbook_version: 2
 runbook_replaces: "RUNBOOK v1 (FastAPI + uvicorn) — устарел, Python-части удалены"
@@ -29,6 +30,11 @@ cache: "127.0.0.1:6379 (ACL-пароль)"
 http_listen: 127.0.0.1:8000
 snapshots: [petproject-clean, acceptance-test]
 ```
+
+> **Режим работы.** `sudo` на стенде требует пароль, поэтому привилегированные операции
+> (`apt`, `systemctl`, запись в `/opt/petproject`, правки в `/etc`) выполняет владелец:
+> агент готовит блоки команд, владелец запускает их и присылает вывод. Снапшот делает
+> только человек, и только он снимается перед риском.
 
 **Что изменилось против RUNBOOK v1.** Удалено всё Python-специфичное: `venv`, `pip`,
 `requirements.txt`, `uvicorn`, `main.py`, Swagger из коробки, Telegram-автоматизация,
@@ -47,7 +53,7 @@ SSH/UFW/sysctl-hardening, установка PostgreSQL, systemd-hardening и cg
 ┌────────────────────────── Хост (Windows: PowerShell + VS Code Remote-SSH) ──────────────────────────┐
 │                                                                                                    │
 │  VirtualBox                                                                                        │
-│  ┌──────────────────────────── VM: ubuntuNik (Ubuntu 22.04 LTS) ─────────────────────────────────┐ │
+│  ┌──────────────────────────── VM: ubuntuNik (Ubuntu 26.04 LTS) ─────────────────────────────────┐ │
 │  │                                                                                               │ │
 │  │   :80/:443   ┌───────────┐   proxy_pass    ┌──────────────────────────────┐                   │ │
 │  │  ───────────►│   Nginx   │────────────────►│  url-shortener (Go)          │                   │ │
@@ -58,7 +64,7 @@ SSH/UFW/sysctl-hardening, установка PostgreSQL, systemd-hardening и cg
 │  │                    ▼ static/                       ▼              ▼                           │ │
 │  │              /opt/petproject/app             ┌───────────┐  ┌───────────┐                     │ │
 │  │                                              │PostgreSQL │  │  Redis    │                     │ │
-│  │                                              │   14      │  │   :6379   │                     │ │
+│  │                                              │   18      │  │   :6379   │                     │ │
 │  │                                              │ :5432     │  │  ACL      │                     │ │
 │  │                                              └───────────┘  └───────────┘                     │ │
 │  └───────────────────────────────────────────────────────────────────────────────────────────────┘ │
@@ -71,14 +77,14 @@ SSH/UFW/sysctl-hardening, установка PostgreSQL, systemd-hardening и cg
 
 ## 1.2. Стек и версии
 
-| Компонент | Версия на Ubuntu 22.04 | Почему именно он |
+| Компонент | Версия на Ubuntu 26.04 | Почему именно он |
 |---|---|---|
-| ОС | Ubuntu 22.04 LTS (Jammy) | LTS до 04.2027, штатные PG 14 / Nginx 1.18 |
-| Go | модуль объявляет `go 1.25` | `pgx/v5` и `go-redis/v9` — pure Go, сборка со `CGO_ENABLED=0` даёт статический бинарник |
-| PostgreSQL | 14.x | Штатная версия в `apt`, нативная установка без Docker |
-| Redis | 7.x (официальный репозиторий Redis) | ACL с 6.0; см. §5.1 — в штатном `apt` Jammy лежит 6.0.16 |
-| Nginx | 1.18.x | `proxy_pass`, `upstream`, keepalive к бэкенду |
-| systemd | 249 | `Type=exec`, cgroups v2, `MemoryMax`, `ProtectProc` |
+| ОС | Ubuntu 26.04.1 LTS «resolute», ядро 7.0 | Фактическая ОС стенда (проверено на ВМ 01.12.2026) |
+| Go | модуль объявляет `go 1.26` | `pgx/v5` и `go-redis/v9` — pure Go, сборка со `CGO_ENABLED=0` даёт статический бинарник |
+| PostgreSQL | 18.x | Штатный пакет в `apt` 26.04, нативная установка без Docker |
+| Redis | 8.0.5 | Штатный `redis-server` в `apt` 26.04; ACL, `SETEX`, `maxmemory-policy`, AOF |
+| Nginx | 1.28.3 | Уже установлен на стенде; `proxy_pass`, `upstream`, keepalive к бэкенду |
+| systemd | новее 249 | `Type=exec`, cgroups v2, `MemoryMax`, `ProtectProc` |
 
 **Почему драйверы pure Go, без CGO.** `mattn/go-sqlite3` (текущий драйвер репозитория)
 требует C-компилятора и тянет CGO. Целевой стек — `jackc/pgx/v5` напрямую (не через
@@ -123,7 +129,7 @@ SSH/UFW/sysctl-hardening, установка PostgreSQL, systemd-hardening и cg
 |---|---|---|---|
 | Рабочая станция | Windows laptop, PowerShell + VS Code Remote-SSH | — | — |
 | Bastion | домашний ПК Ubuntu | `home-jump`, Tailscale `100.81.8.118` | `nik` |
-| Целевая ВМ | VirtualBox `ubuntuNik`, Ubuntu Server 22.04 | Host-Only `192.168.56.101` | `petprojectubuntu` |
+| Целевая ВМ | VirtualBox `ubuntuNik` на `home-jump`, Ubuntu 26.04.1 LTS | Host-Only `192.168.56.101` | `petprojectubuntu` |
 
 На bastion: UFW `deny incoming`, SSH только на интерфейсе `tailscale0`, только по ключу Ed25519.
 
@@ -245,7 +251,7 @@ sudo ss -tulpn
 
 ---
 
-# 4. PostgreSQL 14 — нативная установка
+# 4. PostgreSQL 18 — нативная установка
 
 ## 4.1. Установка
 
@@ -255,16 +261,16 @@ sudo apt update
 sudo apt install -y postgresql postgresql-contrib
 sudo systemctl enable --now postgresql
 sudo systemctl status postgresql --no-pager
-psql --version        # psql (PostgreSQL) 14.x
+psql --version        # psql (PostgreSQL) 18.x
 ```
 
 Структура конфигурации в Debian/Ubuntu — с версией и кластером в пути:
 
 ```
-/etc/postgresql/14/main/postgresql.conf
-/etc/postgresql/14/main/pg_hba.conf
-/var/lib/postgresql/14/main/          # данные
-/var/log/postgresql/postgresql-14-main.log
+/etc/postgresql/18/main/postgresql.conf
+/etc/postgresql/18/main/pg_hba.conf
+/var/lib/postgresql/18/main/          # данные
+/var/log/postgresql/postgresql-18-main.log
 ```
 
 > Типичная ошибка — править несуществующий `/etc/postgresql/postgresql.conf`.
@@ -278,7 +284,8 @@ CREATE ROLE urlshortener WITH LOGIN PASSWORD 'ЗАМЕНИТЬ_НА_СГЕНЕР
 CREATE DATABASE urlshortener_db OWNER urlshortener;
 
 \connect urlshortener_db
--- В PG14 роль PUBLIC по умолчанию имеет CREATE в схеме public — отзываем явно
+-- В PG15+ схема public уже не даёт CREATE роли PUBLIC, но отзыв оставляем:
+-- идемпотентно и явно фиксирует модель прав (в PG14 это было обязательно)
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT ALL ON SCHEMA public TO urlshortener;
 ALTER DATABASE urlshortener_db SET search_path TO public;
@@ -288,14 +295,15 @@ SQL
 Пароль генерируется, а не придумывается:
 
 ```bash
-openssl rand -base64 32
+# Только [0-9a-f]: base64 может дать «/» и «+», которые ломают DSN/ACL и shell
+openssl rand -hex 24
 ```
 
 Хранится **только** в `/opt/petproject/.env` (chmod 600, owner appsvc) и не попадает в git.
 
 ## 4.3. Аутентификация
 
-Дефолт для Jammy, менять ничего не нужно:
+Дефолт для Debian/Ubuntu (в 26.04 такой же), менять ничего не нужно:
 
 ```
 local   all   postgres             peer
@@ -343,28 +351,23 @@ sudo -u postgres dropdb urlshortener_restore
 
 # 5. Redis — кэш
 
-## 5.1. Установка: важная развилка по версии
+## 5.1. Установка
 
-В **штатном** репозитории Ubuntu 22.04 лежит `redis-server 6.0.16`. Целевая версия — 7.x,
-поэтому подключаем официальный репозиторий Redis:
+В штатном репозитории Ubuntu 26.04 лежит `redis-server 8.0.5` — сторонние репозитории
+не нужны.
 
 ```bash
 # [VM]
-sudo apt install -y lsb-release curl gpg
-curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-sudo chmod 644 /usr/share/keyrings/redis-archive-keyring.gpg
-echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" \
-  | sudo tee /etc/apt/sources.list.d/redis.list
 sudo apt update
-apt-cache policy redis-server        # ожидаем 7.x из packages.redis.io
+apt-cache policy redis-server      # ожидаем 8.0.5 из штатного репозитория
 sudo apt install -y redis-server
+sudo systemctl enable --now redis-server
 redis-server --version
 ```
 
-**Если ставить 7.x из внешнего репозитория не хочется** — штатные 6.0.16 закрывают всё,
-что нужно этому стенду: ACL появились в 6.0, `SETEX`, `maxmemory-policy`, AOF — есть.
-Тогда достаточно `sudo apt install -y redis-server` без добавления репозитория.
-Решение зафиксировано в `docs/DECISIONS.md`; менять версию без согласования нельзя.
+**Развилка и решение.** В apt 26.04 есть также `valkey-server 9.0.6` — форк Redis, принятый
+в Ubuntu как замена. Выбран **`redis-server 8.0.5`**: остаёмся на Redis, как зафиксировано
+в задании; код и конфигурация при этом не меняются. Решение записано в `docs/DECISIONS.md`.
 
 ## 5.2. Конфигурация `/etc/redis/redis.conf`
 
@@ -404,10 +407,11 @@ lazyfree-lazy-server-del yes
 
 ```bash
 # [VM] Пароль приложения — свой, не админский
-APP_REDIS_PASS="$(openssl rand -base64 32)"
+APP_REDIS_PASS="$(# Только [0-9a-f]: base64 может дать «/» и «+», которые ломают DSN/ACL и shell
+openssl rand -hex 24)"
 echo "$APP_REDIS_PASS"        # сохранить в /opt/petproject/.env, в git не коммитить
 
-# Redis 7: пароль уже не «requirepass», а ACL-пользователь
+# Redis 6.0+: пароль задаётся ACL-пользователем, а не requirepass
 redis-cli ACL SETUSER urlshortener on ">$APP_REDIS_PASS" ~cache:* +@read +@write +ping +del +set +get +setex +ttl
 redis-cli ACL LIST
 redis-cli ACL GETUSER urlshortener
@@ -464,8 +468,8 @@ scp /tmp/url-shortener petprojectubuntu@192.168.56.101:/tmp/url-shortener
 ```
 
 Альтернатива — установить тулчейн Go на ВМ из официального тарбола (`/usr/local/go`).
-Штатный `apt install golang` на 22.04 даёт Go 1.18, чего **недостаточно**: модуль объявляет
-`go 1.25`. Если ставите тулчейн на ВМ — только официальный архив с go.dev, не apt.
+Штатный `apt install golang` даёт версию ниже требуемой модулем (`go 1.26`) — не годится.
+Если ставите тулчейн на ВМ, только официальный архив с go.dev, а не apt.
 
 ## 6.2. Зависимости
 
