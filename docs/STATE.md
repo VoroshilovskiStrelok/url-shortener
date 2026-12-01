@@ -5,7 +5,7 @@
 
 ```yaml
 layer: 2
-step: S7 / S10 — Nginx: reverse proxy, статика, TLS
+step: S7 / S10 — закрыт (кроме правила UFW для 443); следующий S8
 updated: 2026-12-01
 repo: /mnt/storage/PetP-server/url_shortener/url-shortener
 git_branch: main
