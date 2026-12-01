@@ -997,114 +997,62 @@ Let's Encrypt на стенде невозможен: нет публичног�
 
 # 10. `deploy.sh` — выкладка одной командой
 
-Файл: `/opt/petproject/app/deploy.sh` (в git; запускается на ВМ под `petprojectubuntu`).
+Источник в git: `scripts/deploy.sh`, устанавливается как `/opt/petproject/app/deploy.sh`
+(владелец `root`, режим `0755`). Запускается на ВМ **от root**:
 
 ```bash
-#!/usr/bin/env bash
-# Выкладка собранного бинарника. Запуск: ./deploy.sh /tmp/url-shortener
-set -euo pipefail
-
-BIN_SRC="${1:?usage: deploy.sh <path-to-binary>}"
-APP_DIR="/opt/petproject/app"
-BIN_DST="$APP_DIR/url-shortener"
-STAMP="$(date +%Y%m%d-%H%M%S)"
-
-# 1) Проверки до изменений: артефакт существует и исполняем
-[[ -f "$BIN_SRC" ]] || { echo "FATAL: $BIN_SRC not found"; exit 1; }
-file "$BIN_SRC" | grep -q 'ELF 64-bit' || { echo "FATAL: not a Linux ELF binary"; exit 1; }
-
-# 2) Бэкап текущего бинарника — быстрый откат без снапшота
-if [[ -f "$BIN_DST" ]]; then
-  sudo cp -a "$BIN_DST" "$BIN_DST.bak-$STAMP"
-fi
-
-# 3) Атомарная подмена: сначала кладём рядом, потом mv (rename в одной ФС атомарен)
-sudo install -o appsvc -g appsvc -m 0755 "$BIN_SRC" "$APP_DIR/.url-shortener.new"
-sudo mv -f "$APP_DIR/.url-shortener.new" "$BIN_DST"
-
-# 4) Перезапуск и проверка живости
-sudo systemctl restart petproject
-sleep 2
-systemctl is-active --quiet petproject || { echo "FATAL: service not active"; exit 1; }
-
-# 5) Smoke-тест как критерий успеха деплоя
-/opt/petproject/app/smoke-test.sh
-
-echo "deploy OK: $(sha256sum "$BIN_DST" | cut -c1-12) at $STAMP"
+sudo /opt/petproject/app/deploy.sh /tmp/url-shortener
 ```
 
-Хранение старых бинарников:
+Порядок действий внутри скрипта:
 
-```bash
-# Ротация: оставляем 5 последних
-ls -1t /opt/petproject/app/url-shortener.bak-* 2>/dev/null | tail -n +6 | xargs -r sudo rm -f
-```
+1. **Проверка артефакта** — файл существует и является ELF-бинарником Linux (`file`).
+2. **Бэкап** текущего бинарника в `url-shortener.bak-<дата-время>` — быстрый откат без снапшота.
+3. **Атомарная подмена** — `install` во временное имя рядом, затем `mv`: `rename` в пределах
+   одной ФС атомарен, поэтому на месте бинарника никогда не оказывается недописанный файл.
+4. **Рестарт** unit и проверка `systemctl is-active`; при неудаче — `journalctl -n 25` и выход с кодом 1.
+5. **`smoke-test.sh`** как критерий успеха деплоя (отключается флагом `--no-smoke`).
+6. **Ротация бэкапов** — оставляются 5 последних.
 
 > Порядок важен: сначала проверки, потом бэкап, потом **атомарная** подмена, и только затем
-> рестарт. Так окно, в котором на диске лежит битый бинарник, отсутствует.
+> рестарт. Так окна, в котором на диске лежит битый бинарник, не возникает.
 
 ---
 
 # 11. `smoke-test.sh` — объективный критерий готовности
 
-Файл: `/opt/petproject/app/smoke-test.sh`. Безвреден: ничего не убивает и не перезапускает.
+Источник в git: `scripts/smoke-test.sh`, устанавливается как
+`/opt/petproject/app/smoke-test.sh` (`root:root`, `0755`). Безвреден: ничего не убивает
+и не перезапускает, кроме явного флага `--with-degradation` (тот на время останавливает
+`redis-server` и возвращает его обратно).
 
 ```bash
-#!/usr/bin/env bash
-# Сквозная проверка сервиса. Запуск: ./smoke-test.sh [base_url]
-set -euo pipefail
-
-BASE="${1:-http://127.0.0.1}"
-FAIL=0
-ok()   { printf '  OK   %s\n' "$1"; }
-bad()  { printf '  FAIL %s\n' "$1"; FAIL=1; }
-
-ALIAS="smk$(date +%s | tail -c 6)"
-
-echo "== 1. Служебные эндпоинты =="
-curl -fsS "$BASE/health" >/dev/null && ok "/health" || bad "/health"
-curl -fsS "$BASE/ready"  >/dev/null && ok "/ready"  || bad "/ready"
-curl -fsS "$BASE/nginx-health" >/dev/null && ok "/nginx-health" || bad "/nginx-health"
-
-echo "== 2. Создание ссылки =="
-CODE=$(curl -s -o /tmp/smoke.json -w '%{http_code}' -X POST "$BASE/" \
-  -H 'Content-Type: application/json' \
-  -d "{\"url\":\"https://example.com/smoke\",\"alias\":\"$ALIAS\"}")
-[[ "$CODE" == "200" ]] && ok "POST / -> 200" || bad "POST / -> $CODE"
-grep -q "$ALIAS" /tmp/smoke.json && ok "alias в ответе" || bad "alias отсутствует в ответе"
-
-echo "== 3. Редирект =="
-LOC=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$BASE/$ALIAS")
-[[ "$LOC" == "302 https://example.com/smoke" ]] && ok "GET /{alias} -> 302" || bad "redirect: $LOC"
-
-echo "== 4. Повторный GET (должен обслуживаться кэшем) =="
-curl -s -o /dev/null -w '%{http_code}\n' "$BASE/$ALIAS" | grep -q 302 \
-  && ok "cache hit path" || bad "cache hit path"
-
-echo "== 5. Удаление и инвалидация =="
-CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/$ALIAS")
-[[ "$CODE" == "200" ]] && ok "DELETE /{alias} -> 200" || bad "DELETE -> $CODE"
-CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/$ALIAS")
-[[ "$CODE" == "404" ]] && ok "после DELETE -> 404" || bad "после DELETE -> $CODE"
-
-echo "== 6. Деградация без Redis (ожидаем 200, не 5xx) =="
-sudo systemctl stop redis-server
-sleep 1
-curl -fsS -X POST "$BASE/" -H 'Content-Type: application/json' \
-  -d "{\"url\":\"https://example.com/noredis\",\"alias\":\"nr${ALIAS}\"}" >/dev/null \
-  && ok "PG-only режим работает" || bad "PG-only режим сломан"
-sudo systemctl start redis-server
-
-echo
-[[ "$FAIL" == "0" ]] && echo "SMOKE: PASS" || { echo "SMOKE: FAIL"; exit 1; }
+sudo /opt/petproject/app/smoke-test.sh https://192.168.56.101
+sudo /opt/petproject/app/smoke-test.sh --with-cache https://192.168.56.101
 ```
 
-**Почему шаг 6 обязателен.** «Приложение продолжает работать, когда кэш упал» — главное
-свойство cache-aside. Если Redis недоступен, чтение обязано деградировать до PostgreSQL,
-а не отвечать `500`.
+Что проверяет:
 
-**Сейчас smoke-test пройдёт не полностью:** нет `/health`, `/ready`, `DELETE` и нет
-инвалидации кэша — они появляются на шаге правки кода.
+| Проверка | Ожидание |
+|---|---|
+| `GET /health` | `200` |
+| `GET /ready` | `200` — PostgreSQL и Redis доступны |
+| `GET /nginx-health` | `200` — только при обращении через Nginx |
+| `POST /` без креденшелов | `401` |
+| `POST /` с кредами | `200` и alias в ответе |
+| `GET /{alias}` | `302` на исходный URL |
+| повторный `GET /{alias}` | `302` — путь попадания в кэш |
+| `DELETE /{alias}` | `200`, затем `404` |
+| `--with-cache` | ключ `cache:<alias>` появляется после `GET` и исчезает после `DELETE` |
+| `--with-degradation` | при остановленном Redis `POST` и `GET` работают через PostgreSQL, `/ready` восстанавливается |
+
+Креды BasicAuth берутся из `HTTP_USER`/`HTTP_PASSWORD` или из `/opt/petproject/.env`
+(при необходимости — через `sudo -n`). Если кредов нет, проверки с аутентификацией
+пропускаются с предупреждением, а не падают.
+
+**Почему важна проверка деградации.** «Приложение продолжает работать, когда кэш упал» —
+главное свойство cache-aside: при недоступном Redis чтение обязано деградировать до
+PostgreSQL, а не отвечать `5xx`.
 
 ---
 
