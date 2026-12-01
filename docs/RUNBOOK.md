@@ -1,0 +1,1165 @@
+---
+title: "Пет-проект: url-shortener на Go"
+subtitle: "Runbook v2: Go + PostgreSQL 14 + Redis + Nginx + systemd на Ubuntu 22.04 (VirtualBox). Слой 2"
+date: "1 декабря 2026"
+lang: ru-RU
+toc: true
+toc-title: "Содержание"
+---
+
+# 0. Current state (машиночитаемая шапка)
+
+> Этот блок — точка входа для новой сессии. Полное состояние — в `docs/STATE.md`,
+> журнал решений — в `docs/DECISIONS.md`. Если файлы состояния недоступны — контекст
+> не восстановлен, работу не начинать.
+
+```yaml
+layer: 2
+stack: Go (pgx/v5, go-redis/v9) + PostgreSQL 14 + Redis + Nginx + systemd
+repo: VoroshilovskiStrelok/url-shortener
+runbook_version: 2
+runbook_replaces: "RUNBOOK v1 (FastAPI + uvicorn) — устарел, Python-части удалены"
+app_dir: /opt/petproject/app
+binary: /opt/petproject/app/url-shortener
+env_file: /opt/petproject/.env          # chmod 600, owner appsvc
+unit: /etc/systemd/system/petproject.service
+nginx_site: /etc/nginx/sites-available/petproject
+db: urlshortener_db   # role urlshortener, 127.0.0.1:5432
+cache: "127.0.0.1:6379 (ACL-пароль)"
+http_listen: 127.0.0.1:8000
+snapshots: [petproject-clean, acceptance-test]
+```
+
+**Что изменилось против RUNBOOK v1.** Удалено всё Python-специфичное: `venv`, `pip`,
+`requirements.txt`, `uvicorn`, `main.py`, Swagger из коробки, Telegram-автоматизация,
+systemd-timers сборщика метрик, а также «план роста» ступени 3–9 (Docker, Kubernetes,
+Terraform, Ansible, CI/CD) — это Слои 3–4. Переиспользовано: пользователи и права,
+SSH/UFW/sysctl-hardening, установка PostgreSQL, systemd-hardening и cgroups, Nginx и TLS,
+формат smoke-теста, диагностика и критерии приёмки.
+
+---
+
+# 1. Обзор: что строим
+
+## 1.1. Архитектура
+
+```
+┌────────────────────────── Хост (Windows: PowerShell + VS Code Remote-SSH) ──────────────────────────┐
+│                                                                                                    │
+│  VirtualBox                                                                                        │
+│  ┌──────────────────────────── VM: ubuntuNik (Ubuntu 22.04 LTS) ─────────────────────────────────┐ │
+│  │                                                                                               │ │
+│  │   :80/:443   ┌───────────┐   proxy_pass    ┌──────────────────────────────┐                   │ │
+│  │  ───────────►│   Nginx   │────────────────►│  url-shortener (Go)          │                   │ │
+│  │  ◄───────────│  точка    │  127.0.0.1:8000 │  systemd: petproject.service │                   │ │
+│  │              │  входа    │                 │  User=appsvc                 │                   │ │
+│  │              └─────┬─────┘                 └───────┬──────────────┬───────┘                   │ │
+│  │                    │ /static/                      │ TCP loopback │ TCP loopback                │ │
+│  │                    ▼ static/                       ▼              ▼                           │ │
+│  │              /opt/petproject/app             ┌───────────┐  ┌───────────┐                     │ │
+│  │                                              │PostgreSQL │  │  Redis    │                     │ │
+│  │                                              │   14      │  │   :6379   │                     │ │
+│  │                                              │ :5432     │  │  ACL      │                     │ │
+│  │                                              └───────────┘  └───────────┘                     │ │
+│  └───────────────────────────────────────────────────────────────────────────────────────────────┘ │
+│   Адаптеры VM:  NAT 10.0.2.0/24 (интернет/apt)  ·  Host-Only 192.168.56.0/24 (192.168.56.101)     │
+└────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+Наружу открыты только 22/80/443. PostgreSQL и Redis слушают **только** 127.0.0.1.
+Приложение доступно снаружи единственным путём: Nginx → 127.0.0.1:8000.
+
+## 1.2. Стек и версии
+
+| Компонент | Версия на Ubuntu 22.04 | Почему именно он |
+|---|---|---|
+| ОС | Ubuntu 22.04 LTS (Jammy) | LTS до 04.2027, штатные PG 14 / Nginx 1.18 |
+| Go | модуль объявляет `go 1.25` | `pgx/v5` и `go-redis/v9` — pure Go, сборка со `CGO_ENABLED=0` даёт статический бинарник |
+| PostgreSQL | 14.x | Штатная версия в `apt`, нативная установка без Docker |
+| Redis | 7.x (официальный репозиторий Redis) | ACL с 6.0; см. §5.1 — в штатном `apt` Jammy лежит 6.0.16 |
+| Nginx | 1.18.x | `proxy_pass`, `upstream`, keepalive к бэкенду |
+| systemd | 249 | `Type=exec`, cgroups v2, `MemoryMax`, `ProtectProc` |
+
+**Почему драйверы pure Go, без CGO.** `mattn/go-sqlite3` (текущий драйвер репозитория)
+требует C-компилятора и тянет CGO. Целевой стек — `jackc/pgx/v5` напрямую (не через
+`database/sql`) и `redis/go-redis/v9`. Сборка со `CGO_ENABLED=0` даёт один статический
+файл без glibc-зависимостей: его можно собрать на одной машине и выполнить на другой.
+
+## 1.3. Почему такой порядок работ
+
+1. **База (PG).** Приложению нужно знать, куда подключаться.
+2. **Кэш (Redis).** Второй внешний ресурс; добавляется до первого запуска сервиса, чтобы
+   `/ready` сразу был правдивым.
+3. **Сборка бинарника.** Сначала проверяем руками (`./url-shortener` в терминале),
+   только потом отдаём под systemd.
+4. **systemd.** Процесс должен жить сам и иметь лимиты.
+5. **Nginx.** Снаружи остаётся только прокси.
+6. **deploy.sh + smoke-test.sh.** Автоматизация рутины и объективный критерий готовности.
+
+> **Правило:** сначала работает «руками», потом «под менеджером». systemd-юнит пишем
+> после того, как убедились, что бинарник стартует и отвечает. Иначе будете дебажить
+> юнит, а проблема окажется в коде.
+
+## 1.4. Карта каталогов на сервере
+
+```
+/opt/petproject/
+├── app/                      # код и артефакт релиза; владелец appsvc, группа petproject-dev
+│   ├── url-shortener         # собранный статический бинарник (ExecStart)
+│   └── static/               # отдаётся Nginx напрямую (если есть)
+└── .env                      # секреты и конфигурация, chmod 600, owner appsvc
+```
+
+Каталог `app` — не для записи из-под работающего процесса: изменение кода = новый
+релиз = перезапуск сервиса. Логи идут в journald, а не в файлы рядом с бинарником.
+
+---
+
+# 2. Стенд и доступы
+
+## 2.1. Топология
+
+| Звено | Что это | Адрес / имя | Пользователь |
+|---|---|---|---|
+| Рабочая станция | Windows laptop, PowerShell + VS Code Remote-SSH | — | — |
+| Bastion | домашний ПК Ubuntu | `home-jump`, Tailscale `100.81.8.118` | `nik` |
+| Целевая ВМ | VirtualBox `ubuntuNik`, Ubuntu Server 22.04 | Host-Only `192.168.56.101` | `petprojectubuntu` |
+
+На bastion: UFW `deny incoming`, SSH только на интерфейсе `tailscale0`, только по ключу Ed25519.
+
+## 2.2. Входы с ноутбука
+
+```powershell
+ssh home-jump          # bastion
+ssh petproject-vm      # ВМ через bastion (Host-Only 192.168.56.101)
+ssh -N petproject-web  # SOCKS/проброс для браузера, если настроен
+```
+
+## 2.3. Снапшоты VirtualBox
+
+Существуют `petproject-clean` и `acceptance-test`.
+
+**Правило.** Перед любым риском — миграция БД, установка PG/Redis, правка systemd/Nginx/
+SSH/UFW — снапшот делает **человек**. Агент печатает команду и ждёт «snapshot done»:
+
+```powershell
+# [Windows Laptop / PowerShell] — снапшот перед изменениями
+ssh home-jump "VBoxManage snapshot 'ubuntuNik' take '2026-12-02-before-redis'"
+```
+
+Проверка:
+
+```powershell
+ssh home-jump "VBoxManage snapshot 'ubuntuNik' list"
+```
+
+> Снапшот «на всякий случай» перед экспериментами на `acceptance-test` — не трата места,
+> а единственный дешёвый откат для состояния вне git (пакеты, `/etc`, данные БД).
+
+---
+
+# 3. Пользователи, права, безопасность
+
+## 3.1. Сервисный пользователь и группа
+
+```bash
+# [VM: petprojectubuntu@192.168.56.101] — системный пользователь без логина и без home
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin appsvc
+
+# Группа разработчиков, владеющая кодом; setgid — чтобы новые файлы наследовали группу
+sudo groupadd --system petproject-dev
+sudo usermod -aG petproject-dev appsvc
+
+sudo install -d -o appsvc -g petproject-dev -m 2750 /opt/petproject/app
+sudo install -d -o appsvc -g petproject-dev -m 2750 /opt/petproject/app/static
+```
+
+Проверка: `ls -ld /opt/petproject/app` → `drwxr-s--- appsvc petproject-dev`.
+
+## 3.2. Sudoers — точечно, без «всё можно»
+
+Отдельный файл `/etc/sudoers.d/petproject` (только через `visudo -f`), а не правка
+основного `/etc/sudoers`:
+
+```
+# Разрешаем ровно одну команду без пароля — деплой сервиса
+petprojectubuntu ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart petproject
+petprojectubuntu ALL=(ALL) NOPASSWD: /usr/bin/systemctl reload nginx
+```
+
+> **Стоп-правило.** Правки `/etc/ssh/sshd_config*`, `/etc/sudoers*`, правил UFW, netplan,
+> `/etc/fstab` выполняются только с per-change «yes» владельца.
+
+## 3.3. SSH
+
+Уже настроено на стенде (Слой 1): вход по ключу Ed25519, пароли и root по SSH запрещены.
+Проверка:
+
+```bash
+# [VM] — ключевые параметры
+sudo sshd -T | grep -Ei '^(permitrootlogin|passwordauthentication|pubkeyauthentication|maxauthtries|allowusers)'
+```
+
+## 3.4. UFW
+
+```bash
+# [VM] — наружу только 22/80/443, остальное закрыто
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow 22/tcp
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw --force enable
+sudo ufw status verbose
+```
+
+PG (5432) и Redis (6379) **не открываем**: они слушают loopback, и это единственная защита,
+которая им нужна на этом стенде.
+
+## 3.5. Hardening ядра (sysctl)
+
+```bash
+# [VM] /etc/sysctl.d/99-petproject.conf
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.all.accept_redirects = 0
+kernel.sysrq = 0
+```
+
+```bash
+sudo sysctl --system
+sudo sysctl net.ipv4.tcp_syncookies   # ожидаем 1
+```
+
+## 3.6. Итоговая проверка безопасности
+
+```bash
+# [VM] слушающие порты: 22, 80, 443 — публично; 5432/6379/8000 — только 127.0.0.1
+sudo ss -tulpn
+```
+
+Ожидаемо: `postgresql` на `127.0.0.1:5432`, `redis-server` на `127.0.0.1:6379`,
+бинарник на `127.0.0.1:8000`, `nginx` на `0.0.0.0:80` и `0.0.0.0:443`.
+
+---
+
+# 4. PostgreSQL 14 — нативная установка
+
+## 4.1. Установка
+
+```bash
+# [VM]
+sudo apt update
+sudo apt install -y postgresql postgresql-contrib
+sudo systemctl enable --now postgresql
+sudo systemctl status postgresql --no-pager
+psql --version        # psql (PostgreSQL) 14.x
+```
+
+Структура конфигурации в Debian/Ubuntu — с версией и кластером в пути:
+
+```
+/etc/postgresql/14/main/postgresql.conf
+/etc/postgresql/14/main/pg_hba.conf
+/var/lib/postgresql/14/main/          # данные
+/var/log/postgresql/postgresql-14-main.log
+```
+
+> Типичная ошибка — править несуществующий `/etc/postgresql/postgresql.conf`.
+
+## 4.2. Роль и база
+
+```bash
+# [VM] — роль приложения отдельно от владельца объектов
+sudo -u postgres psql <<'SQL'
+CREATE ROLE urlshortener WITH LOGIN PASSWORD 'ЗАМЕНИТЬ_НА_СГЕНЕРИРОВАННЫЙ';
+CREATE DATABASE urlshortener_db OWNER urlshortener;
+
+\connect urlshortener_db
+-- В PG14 роль PUBLIC по умолчанию имеет CREATE в схеме public — отзываем явно
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT ALL ON SCHEMA public TO urlshortener;
+ALTER DATABASE urlshortener_db SET search_path TO public;
+SQL
+```
+
+Пароль генерируется, а не придумывается:
+
+```bash
+openssl rand -base64 32
+```
+
+Хранится **только** в `/opt/petproject/.env` (chmod 600, owner appsvc) и не попадает в git.
+
+## 4.3. Аутентификация
+
+Дефолт для Jammy, менять ничего не нужно:
+
+```
+local   all   postgres             peer
+local   all   all                  peer
+host    all   all   127.0.0.1/32   scram-sha-256
+host    all   all   ::1/128        scram-sha-256
+```
+
+Приложение ходит **по TCP на 127.0.0.1** — значит, по паролю (`scram-sha-256`), а не peer.
+`listen_addresses` оставляем `localhost`: менять на `0.0.0.0` без необходимости — прямой
+путь к открытой в интернет БД.
+
+```bash
+sudo -u postgres psql -c "SHOW password_encryption;"   # scram-sha-256
+```
+
+## 4.4. Проверка подключения
+
+```bash
+# [VM] — как это будет делать приложение
+PGPASSWORD='...' psql -h 127.0.0.1 -U urlshortener -d urlshortener_db \
+  -c 'SELECT current_user, current_database();'
+
+sudo -u postgres psql -c '\l'          # база существует, владелец urlshortener
+sudo -u postgres psql -c '\du urlshortener'
+```
+
+## 4.5. Резервная копия с проверкой восстановления
+
+```bash
+# [VM]
+sudo -u postgres pg_dump -Fc urlshortener_db > /var/backups/urlshortener_db-$(date +%F).dump
+
+# Обязательный шаг: восстановить в чистую базу и убедиться, что таблица на месте
+sudo -u postgres createdb urlshortener_restore
+sudo -u postgres pg_restore -d urlshortener_restore /var/backups/urlshortener_db-2026-12-02.dump
+sudo -u postgres psql -d urlshortener_restore -c '\dt'
+sudo -u postgres dropdb urlshortener_restore
+```
+
+> «Бэкап, который не восстанавливали, — это не бэкап». Демонстрируйте именно restore,
+> а не факт наличия файла.
+
+---
+
+# 5. Redis — кэш
+
+## 5.1. Установка: важная развилка по версии
+
+В **штатном** репозитории Ubuntu 22.04 лежит `redis-server 6.0.16`. Целевая версия — 7.x,
+поэтому подключаем официальный репозиторий Redis:
+
+```bash
+# [VM]
+sudo apt install -y lsb-release curl gpg
+curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
+sudo chmod 644 /usr/share/keyrings/redis-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" \
+  | sudo tee /etc/apt/sources.list.d/redis.list
+sudo apt update
+apt-cache policy redis-server        # ожидаем 7.x из packages.redis.io
+sudo apt install -y redis-server
+redis-server --version
+```
+
+**Если ставить 7.x из внешнего репозитория не хочется** — штатные 6.0.16 закрывают всё,
+что нужно этому стенду: ACL появились в 6.0, `SETEX`, `maxmemory-policy`, AOF — есть.
+Тогда достаточно `sudo apt install -y redis-server` без добавления репозитория.
+Решение зафиксировано в `docs/DECISIONS.md`; менять версию без согласования нельзя.
+
+## 5.2. Конфигурация `/etc/redis/redis.conf`
+
+```conf
+# --- Сеть: только loopback ---
+bind 127.0.0.1 -::1
+protected-mode yes
+port 6379
+timeout 0
+tcp-keepalive 300
+
+# --- Память: без потолка Redis съест RAM, и OOM-killer убьёт соседей ---
+maxmemory 256mb
+maxmemory-policy allkeys-lru
+maxmemory-samples 5
+
+# --- Персистентность ---
+appendonly yes
+appendfilename "appendonly.aof"
+appendfsync everysec
+
+# --- Логи: в stdout → systemd → journald, единый источник ---
+loglevel notice
+logfile ""
+supervised no
+
+# --- Производительность: удаление большого ключа не блокирует остальных ---
+lazyfree-lazy-eviction yes
+lazyfree-lazy-expire yes
+lazyfree-lazy-server-del yes
+```
+
+Пароль в файле **не храним** — он задаётся через ACL и живёт в `.env` (§5.3).
+`allkeys-lru` — правильная политика для кэша: лучше потерять запись кэша, чем вернуть ошибку.
+
+## 5.3. ACL: отдельный пользователь приложения
+
+```bash
+# [VM] Пароль приложения — свой, не админский
+APP_REDIS_PASS="$(openssl rand -base64 32)"
+echo "$APP_REDIS_PASS"        # сохранить в /opt/petproject/.env, в git не коммитить
+
+# Redis 7: пароль уже не «requirepass», а ACL-пользователь
+redis-cli ACL SETUSER urlshortener on ">$APP_REDIS_PASS" ~cache:* +@read +@write +ping +del +set +get +setex +ttl
+redis-cli ACL LIST
+redis-cli ACL GETUSER urlshortener
+redis-cli ACL SETUSER default off      # админ входит как redis-cli --user admin
+```
+
+Что это даёт:
+
+* отдельный пользователь `urlshortener` — пароль приложения не равен админскому;
+* `~cache:*` — приложение физически не может трогать чужие ключи;
+* `+@read +@write` — нельзя `CONFIG SET`, `FLUSHALL`, `SHUTDOWN`, `MODULE LOAD`;
+* `default off` — анонимных подключений нет.
+
+> `redis-cli -a ПАРОЛЬ` виден в `ps` всем пользователям. Используйте переменную
+> `REDISCLI_AUTH` (Redis ≥ 6.2 можно и `--askpass`).
+
+## 5.4. Проверка
+
+```bash
+# [VM]
+sudo systemctl restart redis-server
+REDISCLI_AUTH="$APP_REDIS_PASS" redis-cli --user urlshortener ping    # PONG
+
+redis-cli INFO server | grep -E 'redis_version|redis_mode'
+redis-cli INFO memory | grep -E 'used_memory_human|maxmemory_human'
+redis-cli INFO stats  | grep -E 'keyspace_hits|keyspace_misses'
+
+# Только loopback
+sudo ss -tlnp | grep 6379        # 127.0.0.1:6379, не 0.0.0.0
+```
+
+---
+
+# 6. Сборка Go-бинарника
+
+## 6.1. Где собирать
+
+Рекомендуется собирать **на bastion** и копировать готовый файл на ВМ. Тогда Go на ВМ не
+нужен вообще, а на сервере оказывается только артефакт.
+
+```bash
+# [Jump Host: nik@HomePCNik] — статическая сборка под Linux/amd64
+cd /path/to/url-shortener
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+  -o /tmp/url-shortener ./cmd/url-shortener
+
+file /tmp/url-shortener       # ELF 64-bit ... statically linked
+sha256sum /tmp/url-shortener  # хэш релиза — фиксируется в отчёте
+```
+
+```bash
+# [Jump Host] — доставка на ВМ (через bastion-транзит)
+scp /tmp/url-shortener petprojectubuntu@192.168.56.101:/tmp/url-shortener
+```
+
+Альтернатива — установить тулчейн Go на ВМ из официального тарбола (`/usr/local/go`).
+Штатный `apt install golang` на 22.04 даёт Go 1.18, чего **недостаточно**: модуль объявляет
+`go 1.25`. Если ставите тулчейн на ВМ — только официальный архив с go.dev, не apt.
+
+## 6.2. Зависимости
+
+Текущий `go.mod` тянет `mattn/go-sqlite3` (CGO). Целевые драйверы, которых в `go.mod`
+**пока нет** и которые добавляются на шаге правки кода:
+
+| Задача | Модуль | Примечание |
+|---|---|---|
+| PostgreSQL-пул | `github.com/jackc/pgx/v5` (пакет `pgxpool`) | pure Go, без CGO |
+| Redis-клиент | `github.com/redis/go-redis/v9` | pure Go, поддерживает ACL |
+
+Остальные зависимости репозитория (`go-chi/chi/v5`, `go-chi/render`,
+`go-playground/validator/v10`, `ilyakaznacheev/cleanenv`, `stretchr/testify`) остаются.
+
+```bash
+# [Repo] — после правки импортов
+go get github.com/jackc/pgx/v5@latest
+go get github.com/redis/go-redis/v9@latest
+go mod tidy
+go build ./... && go test ./...
+```
+
+## 6.3. Установка артефакта на ВМ
+
+```bash
+# [VM] — атомарная подмена: сначала во временный файл, потом mv
+sudo install -o appsvc -g appsvc -m 0755 /tmp/url-shortener /opt/petproject/app/url-shortener
+sudo -u appsvc test -x /opt/petproject/app/url-shortener && echo "binary ok"
+sudo rm -f /tmp/url-shortener
+```
+
+---
+
+# 7. Приложение: конфигурация и контракт
+
+## 7.1. `.env` — `/opt/petproject/.env`
+
+```bash
+# [VM]
+sudo install -o appsvc -g appsvc -m 0600 /dev/null /opt/petproject/.env
+sudo -u appsvc tee /opt/petproject/.env >/dev/null <<'ENV'
+DATABASE_URL=postgres://urlshortener:ЗАМЕНИТЬ@127.0.0.1:5432/urlshortener_db?sslmode=disable
+REDIS_ADDR=127.0.0.1:6379
+REDIS_PASSWORD=ЗАМЕНИТЬ
+HTTP_ADDR=127.0.0.1:8000
+LOG_LEVEL=info
+CACHE_TTL=300s
+ENV
+sudo chmod 600 /opt/petproject/.env
+```
+
+| Переменная | Смысл | Дефолт в коде |
+|---|---|---|
+| `DATABASE_URL` | DSN для `pgxpool` | нет, обязательна |
+| `REDIS_ADDR` | `host:port` Redis | нет, обязательна |
+| `REDIS_PASSWORD` | пароль ACL-пользователя | нет, обязательна |
+| `HTTP_ADDR` | адрес прослушивания | `127.0.0.1:8000` |
+| `LOG_LEVEL` | `debug`/`info`/`warn`/`error` | `info` |
+| `CACHE_TTL` | TTL ключа кэша для `GET /{alias}` | `300s` (значение предложено, см. DECISIONS) |
+
+**Что сейчас не так в коде.** `internal/config` требует YAML и `CONFIG_PATH`, а пароль
+Basic-Auth лежит открытым текстом в `config/local.yaml` (`user: myuser` / `password: mypass`)
+— это пароль, закоммиченный в git. На шаге правки кода конфиг переводится на переменные
+окружения, а `local.yaml` из репозитория удаляется.
+
+## 7.2. Контракт эндпоинтов (целевой)
+
+| Метод | Путь | Назначение | Ответ |
+|---|---|---|---|
+| `POST` | `/` | создать короткую ссылку | `200` `{"status":"OK","alias":"..."}` |
+| `GET` | `/{alias}` | редирект | `302` + `Location` |
+| `DELETE` | `/{alias}` | удалить ссылку | `200` `{"status":"OK"}` |
+| `GET` | `/health` | liveness, **без** обращений к PG/Redis | `200` всегда, пока процесс жив |
+| `GET` | `/ready` | readiness: PG + Redis | `200`, иначе `503` |
+
+**Разделение liveness/readiness — не формальность.** Если `/health` начнёт ходить в БД,
+то при недоступной БД оркестратор/мониторинг будет рестартовать живой процесс вместо того,
+чтобы просто вывести его из балансировки. Сейчас в коде есть только `/ping` и `/`.
+
+**Известные дефекты, которые чинятся вместе с драйвером** (DevOps-обоснование: без них
+кэш и обработка ошибок не работают):
+
+* `internal/storage/sqlite/sqlite.go:33,56` — `fmt.Errorf("#{op}: #{err}")`: строка не
+  интерполируется и не оборачивает ошибку через `%w`;
+* из-за этого `storage.ErrURLExists` / `storage.ErrURLNotFound` **никогда** не находятся
+  через `errors.Is`, и `redirect` отдаёт `not found` с кодом `200` вместо `404`;
+* в `cmd/url-shortener/main.go` `middleware.Logger` подключён дважды (двойные строки логов);
+* `router.Post("/url", ...)` и `router.Route("/url", ...)` дублируют обработчик;
+* `DELETE` не реализован (`//TODO`), а кэш без инвалидации на `DELETE`/`POST` нельзя.
+
+## 7.3. Graceful shutdown — обязательное требование
+
+При `SIGTERM` от `systemctl stop` сервис должен:
+
+1. перестать принимать новые соединения (`http.Server.Shutdown` с контекстом и таймаутом);
+2. дождаться завершения текущих запросов;
+3. закрыть пул `pgxpool` (`pool.Close()`);
+4. закрыть клиент Redis (`rdb.Close()`);
+5. выйти с кодом 0.
+
+Без этого `TimeoutStopSec=30` будет добивать процесс, рвать запросы и оставлять
+незакрытые соединения к PG. Сейчас в `main.go` стоит `srv.ListenAndServe()` без обработки
+сигналов — это правится на шаге кода.
+
+## 7.4. Первый запуск «руками» (до systemd)
+
+```bash
+# [VM] — от имени сервисного пользователя, конфиг подхватывается из окружения
+sudo -u appsvc env $(sudo cat /opt/petproject/.env | xargs) /opt/petproject/app/url-shortener
+```
+
+В другом терминале:
+
+```bash
+# [VM]
+curl -s http://127.0.0.1:8000/health
+curl -s http://127.0.0.1:8000/ready
+curl -si -X POST http://127.0.0.1:8000/ -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com","alias":"exmpl1"}' | head -20
+curl -si http://127.0.0.1:8000/exmpl1 | head -5     # 302 + Location
+```
+
+Только после успешного ответа — переходим к systemd.
+
+---
+
+# 8. systemd: `/etc/systemd/system/petproject.service`
+
+## 8.1. Полный текст юнита
+
+```ini
+[Unit]
+Description=Pet Project API (Go url-shortener)
+Documentation=file:/opt/petproject/app/RUNBOOK.md
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=appsvc
+Group=appsvc
+WorkingDirectory=/opt/petproject/app
+EnvironmentFile=/opt/petproject/.env
+
+# Дешёвая проверка до старта: нет/не исполняем бинарник — падаем сразу и внятно
+ExecStartPre=/usr/bin/test -x /opt/petproject/app/url-shortener
+# Абсолютный путь обязателен: systemd не использует PATH из /etc/environment
+ExecStart=/opt/petproject/app/url-shortener
+
+Restart=always
+RestartSec=5
+TimeoutStartSec=30
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# --- Лимиты ресурсов (cgroups v2) ---
+MemoryHigh=256M
+MemoryMax=384M
+MemorySwapMax=0
+TasksMax=64
+CPUQuota=50%
+
+# --- Hardening ---
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+UMask=0077
+ReadWritePaths=/opt/petproject
+RuntimeDirectory=petproject
+RuntimeDirectoryMode=0750
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=petproject
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## 8.2. Разбор — что и почему
+
+### `[Unit]`
+
+| Параметр | Зачем |
+|---|---|
+| `After=network-online.target` | Стартовать после появления IP/шлюза, а не просто после подъёма сетевого стека |
+| `After=postgresql.service redis-server.service` | Порядок: сначала зависимости, потом приложение. Это **не** гарантия готовности — за готовность отвечает `/ready` |
+| `Wants=network-online.target` | Мягкая зависимость: target не поднялся — юнит всё равно стартует |
+| `StartLimitIntervalSec` / `StartLimitBurst` | Не дать уйти в цикл рестартов: 5 попыток за 60 с, затем `start request repeated too quickly` |
+
+### `[Service]`
+
+| Параметр | Зачем |
+|---|---|
+| `Type=exec` | Юнит считается запущенным после успешного `execve`: нет бинарника — видно сразу |
+| `User=` / `Group=` | Процесс работает не от root: уязвимость даёт злоумышленнику только права `appsvc` |
+| `EnvironmentFile=` | Секреты отдельно от кода, файл 600 |
+| `ExecStart=` | Абсолютный путь: у systemd свой минимальный `PATH` |
+| `Restart=always` | Перезапуск при любом завершении, включая `kill -9`; `systemctl stop` рестарт подавляет |
+| `RestartSec=5` | Пауза против «горячего цикла», съедающего CPU и диск |
+| `KillSignal=SIGTERM` + `TimeoutStopSec=30` | Дать приложению время на graceful shutdown, но не ждать бесконечно |
+| `MemoryHigh=256M` | Мягкий лимит: при превышении ядро притормаживает процесс (throttling), процесс жив |
+| `MemoryMax=384M` | Жёсткий лимит: срабатывает cgroup-aware OOM-killer, убивает процесс внутри этой cgroup |
+| `MemorySwapMax=0` | Запрет swap в cgroup: отказ становится быстрым и локальным, а не «всё зависло» |
+| `TasksMax=64` | Потолок на число задач — защита от форк-бомбы |
+| `CPUQuota=50%` | Не более половины ядра |
+
+> **Ключевая мысль:** лимит памяти — это не «чтобы не ел много», а предсказуемость отказа.
+> Изоляция превращает падение сервиса в локальный инцидент, а не в деградацию всего сервера.
+
+### Hardening
+
+| Параметр | Что даёт |
+|---|---|
+| `NoNewPrivileges=true` | Блокирует повышение привилегий через setuid |
+| `PrivateTmp=true` | Свой `/tmp`: чужие файлы не видны, атака через world-writable `/tmp` невозможна |
+| `ProtectSystem=strict` | Вся ФС read-only, кроме `/dev`, `/proc`, `/sys`; запись — только в `ReadWritePaths` |
+| `ProtectHome=true` | `/home`, `/root`, `/run/user` скрыты — сервис не достанет чужие ключи |
+| `ProtectKernelTunables/Modules`, `ProtectControlGroups` | Нельзя менять параметры ядра, грузить модули и выходить из своей cgroup |
+| `ProtectProc=invisible` | Сервис не видит процессы других пользователей (systemd 249 — поддерживает) |
+| `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` | Только нужные семейства сокетов |
+| `SystemCallArchitectures=native` | Только 64-битные syscall'ы |
+| `UMask=0077` | Создаваемые файлы — 600/700 |
+| `ReadWritePaths=/opt/petproject` | Единственное исключение из read-only |
+| `RuntimeDirectory=petproject` | systemd создаст `/run/petproject` (750) и уберёт при остановке |
+
+> При отладке `ProtectSystem=strict` и `ProtectProc=invisible` мешают смотреть внутрь.
+> Отключайте **конкретный** параметр, а не весь набор hardening.
+
+## 8.3. Запуск и проверка
+
+```bash
+# [VM] — юнит хранится в git как systemd/petproject.service (добавляется на шаге S6),
+# при выкладке копируется в /opt/petproject/app/systemd/
+sudo install -o root -g root -m 0644 /opt/petproject/app/systemd/petproject.service \
+  /etc/systemd/system/petproject.service
+sudo systemd-analyze verify /etc/systemd/system/petproject.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now petproject
+sudo systemctl status petproject --no-pager
+```
+
+Ожидаемо: `Active: active (running)`, `Main PID: <pid> (url-shortener)`,
+`Memory: ... (limit: 384.0M)`, `Tasks: ... (limit: 64)`.
+
+```bash
+sudo journalctl -u petproject -f            # follow
+sudo journalctl -u petproject --since "10 min ago"
+sudo journalctl -u petproject -p err        # только ошибки
+```
+
+## 8.4. Проверка автоперезапуска и лимитов
+
+```bash
+# [VM] — имитируем падение
+MAINPID=$(systemctl show -p MainPID --value petproject); echo "MainPID = $MAINPID"
+sudo kill -9 "$MAINPID"
+sleep 7
+systemctl show -p MainPID -p NRestarts --value petproject   # PID новый, NRestarts вырос
+```
+
+Ожидаемый журнал: `Main process exited, code=killed, status=9/KILL` → `Scheduled restart job`.
+
+```bash
+# Лимиты, которые применил systemd
+sudo systemctl show petproject -p MemoryMax -p MemoryHigh -p MemorySwapMax -p TasksMax
+# MemoryMax=402653184  MemoryHigh=268435456  MemorySwapMax=0  TasksMax=64
+
+# Что реально в cgroup
+sudo cat /sys/fs/cgroup/system.slice/petproject.service/memory.max
+sudo systemctl show petproject -p MemoryCurrent
+sudo systemd-cgtop -m --iterations=1
+```
+
+> Для Go graceful shutdown особенно важен: `kill -9` перехватить нельзя, поэтому «вечность»
+> процесса обеспечивает **менеджер процесса**, а не приложение.
+
+---
+
+# 9. Nginx — точка входа
+
+## 9.1. Установка и удаление дефолтного сайта
+
+```bash
+# [VM]
+sudo apt install -y nginx
+sudo systemctl enable --now nginx
+nginx -v
+sudo rm -f /etc/nginx/sites-enabled/default   # иначе перехватит default_server
+```
+
+## 9.2. Конфигурация `/etc/nginx/sites-available/petproject`
+
+```nginx
+upstream petproject_backend {
+    server 127.0.0.1:8000 max_fails=3 fail_timeout=10s;
+    keepalive 16;
+}
+
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    server_tokens off;
+
+    access_log /var/log/nginx/petproject.access.log;
+    error_log  /var/log/nginx/petproject.error.log warn;
+
+    client_max_body_size 1m;
+
+    # Статику отдаёт сам Nginx. Префикс /static/ выбран намеренно:
+    # корень "/" занят API (POST /) и редиректами GET /{alias}.
+    location /static/ {
+        alias /opt/petproject/app/static/;
+        try_files $uri =404;
+        access_log off;
+        expires 1h;
+    }
+
+    location / {
+        proxy_pass http://petproject_backend;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection        "";
+
+        proxy_connect_timeout 5s;
+        proxy_send_timeout    60s;
+        proxy_read_timeout    60s;
+
+        proxy_buffering on;
+        proxy_buffers 16 16k;
+        proxy_busy_buffers_size 32k;
+    }
+
+    location = /nginx-health {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    client_body_timeout 15s;
+    client_header_timeout 15s;
+    send_timeout 30s;
+}
+```
+
+## 9.3. Разбор — что и почему
+
+| Директива | Зачем |
+|---|---|
+| `upstream` | Именованная группа бэкендов: адреса меняются в одном месте, включается keepalive и отказоустойчивость |
+| `max_fails=3 fail_timeout=10s` | Бэкенд, трижды не ответивший, считается недоступным на 10 секунд — простейший балансировщик |
+| `keepalive 16` + `proxy_http_version 1.1` + `Connection ""` | Nginx держит до 16 соединений к бэкенду. HTTP/1.0 keep-alive не умеет, а `Connection: close` его рвёт — нужны все три директивы вместе |
+| `X-Real-IP` / `X-Forwarded-For` | Только Nginx видит реальный IP клиента; без заголовков в логах Go будет `127.0.0.1` |
+| `X-Forwarded-Proto` | Приложение понимает, что клиент пришёл по HTTPS |
+| `proxy_read_timeout 60s` | Без него зависший бэкенд держит клиента бесконечно |
+| `proxy_buffering on` | Развязывает скорость бэкенда и клиента |
+| `location /static/` + `alias` | Статика силами Nginx: epoll, десятки тысяч соединений, ноль интерпретации |
+| `server_tokens off` | Не отдавать версию nginx в заголовках и на страницах ошибок |
+| `location = /nginx-health` | Технический эндпоинт без логов — для внешнего мониторинга |
+
+**Почему статика на `/static/`, а не на `/`.** Целевой контракт API держит `POST /` и
+`GET /{alias}` в корне. `try_files` для корня отдал бы `index.html` и на `POST /`,
+сломав создание ссылки. Поэтому корень целиком проксируется, а статика живёт под префиксом.
+**Следствие:** псевдоним (alias) не должен начинаться с зарезервированных слов
+(`static`, `health`, `ready`, `nginx-health`) — эту проверку надо добавить в валидацию
+на этапе правки кода, иначе alias перекроет служебный путь.
+
+## 9.4. Активация и проверка
+
+```bash
+# [VM]
+sudo ln -sf /etc/nginx/sites-available/petproject /etc/nginx/sites-enabled/petproject
+sudo nginx -t                       # ОБЯЗАТЕЛЬНО до reload
+sudo systemctl reload nginx
+
+curl -s http://127.0.0.1/nginx-health
+curl -s http://127.0.0.1/health
+curl -s http://127.0.0.1/ready
+```
+
+## 9.5. HTTPS — самоподписанный сертификат
+
+```bash
+# [VM] CN и SAN — Host-Only адрес стенда
+sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+  -keyout /etc/ssl/private/petproject.key \
+  -out /etc/ssl/certs/petproject.crt \
+  -subj "/CN=192.168.56.101" \
+  -addext "subjectAltName=IP:192.168.56.101"
+sudo chmod 600 /etc/ssl/private/petproject.key
+```
+
+```nginx
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name _;
+
+    ssl_certificate     /etc/ssl/certs/petproject.crt;
+    ssl_certificate_key /etc/ssl/private/petproject.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+    # location-блоки — те же, что на :80
+}
+```
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+curl -k https://127.0.0.1/health
+```
+
+Let's Encrypt на стенде невозможен: нет публичного домена и внешнего 80/443. Для локального
+стенда это ожидаемо; в проде — `certbot --nginx`.
+
+---
+
+# 10. `deploy.sh` — выкладка одной командой
+
+Файл: `/opt/petproject/app/deploy.sh` (в git; запускается на ВМ под `petprojectubuntu`).
+
+```bash
+#!/usr/bin/env bash
+# Выкладка собранного бинарника. Запуск: ./deploy.sh /tmp/url-shortener
+set -euo pipefail
+
+BIN_SRC="${1:?usage: deploy.sh <path-to-binary>}"
+APP_DIR="/opt/petproject/app"
+BIN_DST="$APP_DIR/url-shortener"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+
+# 1) Проверки до изменений: артефакт существует и исполняем
+[[ -f "$BIN_SRC" ]] || { echo "FATAL: $BIN_SRC not found"; exit 1; }
+file "$BIN_SRC" | grep -q 'ELF 64-bit' || { echo "FATAL: not a Linux ELF binary"; exit 1; }
+
+# 2) Бэкап текущего бинарника — быстрый откат без снапшота
+if [[ -f "$BIN_DST" ]]; then
+  sudo cp -a "$BIN_DST" "$BIN_DST.bak-$STAMP"
+fi
+
+# 3) Атомарная подмена: сначала кладём рядом, потом mv (rename в одной ФС атомарен)
+sudo install -o appsvc -g appsvc -m 0755 "$BIN_SRC" "$APP_DIR/.url-shortener.new"
+sudo mv -f "$APP_DIR/.url-shortener.new" "$BIN_DST"
+
+# 4) Перезапуск и проверка живости
+sudo systemctl restart petproject
+sleep 2
+systemctl is-active --quiet petproject || { echo "FATAL: service not active"; exit 1; }
+
+# 5) Smoke-тест как критерий успеха деплоя
+/opt/petproject/app/smoke-test.sh
+
+echo "deploy OK: $(sha256sum "$BIN_DST" | cut -c1-12) at $STAMP"
+```
+
+Хранение старых бинарников:
+
+```bash
+# Ротация: оставляем 5 последних
+ls -1t /opt/petproject/app/url-shortener.bak-* 2>/dev/null | tail -n +6 | xargs -r sudo rm -f
+```
+
+> Порядок важен: сначала проверки, потом бэкап, потом **атомарная** подмена, и только затем
+> рестарт. Так окно, в котором на диске лежит битый бинарник, отсутствует.
+
+---
+
+# 11. `smoke-test.sh` — объективный критерий готовности
+
+Файл: `/opt/petproject/app/smoke-test.sh`. Безвреден: ничего не убивает и не перезапускает.
+
+```bash
+#!/usr/bin/env bash
+# Сквозная проверка сервиса. Запуск: ./smoke-test.sh [base_url]
+set -euo pipefail
+
+BASE="${1:-http://127.0.0.1}"
+FAIL=0
+ok()   { printf '  OK   %s\n' "$1"; }
+bad()  { printf '  FAIL %s\n' "$1"; FAIL=1; }
+
+ALIAS="smk$(date +%s | tail -c 6)"
+
+echo "== 1. Служебные эндпоинты =="
+curl -fsS "$BASE/health" >/dev/null && ok "/health" || bad "/health"
+curl -fsS "$BASE/ready"  >/dev/null && ok "/ready"  || bad "/ready"
+curl -fsS "$BASE/nginx-health" >/dev/null && ok "/nginx-health" || bad "/nginx-health"
+
+echo "== 2. Создание ссылки =="
+CODE=$(curl -s -o /tmp/smoke.json -w '%{http_code}' -X POST "$BASE/" \
+  -H 'Content-Type: application/json' \
+  -d "{\"url\":\"https://example.com/smoke\",\"alias\":\"$ALIAS\"}")
+[[ "$CODE" == "200" ]] && ok "POST / -> 200" || bad "POST / -> $CODE"
+grep -q "$ALIAS" /tmp/smoke.json && ok "alias в ответе" || bad "alias отсутствует в ответе"
+
+echo "== 3. Редирект =="
+LOC=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$BASE/$ALIAS")
+[[ "$LOC" == "302 https://example.com/smoke" ]] && ok "GET /{alias} -> 302" || bad "redirect: $LOC"
+
+echo "== 4. Повторный GET (должен обслуживаться кэшем) =="
+curl -s -o /dev/null -w '%{http_code}\n' "$BASE/$ALIAS" | grep -q 302 \
+  && ok "cache hit path" || bad "cache hit path"
+
+echo "== 5. Удаление и инвалидация =="
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/$ALIAS")
+[[ "$CODE" == "200" ]] && ok "DELETE /{alias} -> 200" || bad "DELETE -> $CODE"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/$ALIAS")
+[[ "$CODE" == "404" ]] && ok "после DELETE -> 404" || bad "после DELETE -> $CODE"
+
+echo "== 6. Деградация без Redis (ожидаем 200, не 5xx) =="
+sudo systemctl stop redis-server
+sleep 1
+curl -fsS -X POST "$BASE/" -H 'Content-Type: application/json' \
+  -d "{\"url\":\"https://example.com/noredis\",\"alias\":\"nr${ALIAS}\"}" >/dev/null \
+  && ok "PG-only режим работает" || bad "PG-only режим сломан"
+sudo systemctl start redis-server
+
+echo
+[[ "$FAIL" == "0" ]] && echo "SMOKE: PASS" || { echo "SMOKE: FAIL"; exit 1; }
+```
+
+**Почему шаг 6 обязателен.** «Приложение продолжает работать, когда кэш упал» — главное
+свойство cache-aside. Если Redis недоступен, чтение обязано деградировать до PostgreSQL,
+а не отвечать `500`.
+
+**Сейчас smoke-test пройдёт не полностью:** нет `/health`, `/ready`, `DELETE` и нет
+инвалидации кэша — они появляются на шаге правки кода.
+
+---
+
+# 12. Миграция данных SQLite → PostgreSQL
+
+Пошаговая процедура с верификацией вынесена в отдельный документ:
+**`docs/MIGRATION.sqlite-to-pg.md`**. Кратко: снапшот `acceptance-test` → схема в PG →
+экспорт CSV (`sqlite3 .mode csv`) → `\copy` → сверка количества и контрольной суммы →
+выборочное сравнение записей.
+
+> Миграция выполняется **только** на снапшоте `acceptance-test` и только после
+> «snapshot done» от владельца.
+
+---
+
+# 13. Откат
+
+| Ситуация | Откат |
+|---|---|
+| Сломан бинарник после деплоя | `sudo cp -a /opt/petproject/app/url-shortener.bak-<stamp> /opt/petproject/app/url-shortener && sudo systemctl restart petproject` |
+| Сломана конфигурация Nginx | `sudo rm -f /etc/nginx/sites-enabled/petproject && sudo systemctl reload nginx` |
+| Сломана конфигурация PG/Redis | `sudo git -C /etc/petproject-config diff` → вернуть файл из бэкапа, `systemctl reload` |
+| Сломано состояние системы целиком | `sudo systemctl stop petproject; ssh home-jump "VBoxManage snapshot 'ubuntuNik' restore 'acceptance-test'"` |
+| Неудачный коммит | `git revert <sha>` — история остаётся честной |
+
+**Правило:** откат со снапшота — последнее средство. Сначала пробуем `git revert`,
+бэкап бинарника и рестарт конкретного сервиса.
+
+---
+
+# 14. Диагностика, чек-лист и критерии приёмки
+
+## 14.1. Таблица «симптом → причина → команда»
+
+| Симптом | Вероятная причина | Команда |
+|---|---|---|
+| `502 Bad Gateway` из Nginx | Приложение не слушает `127.0.0.1:8000` | `sudo journalctl -u petproject -n 50`; `sudo ss -tlnp \| grep 8000` |
+| `unit is not active`, рестарты по кругу | Ошибка конфига/DSN, процесс падает на старте | `sudo journalctl -u petproject -n 100`; `sudo -u appsvc ... ./url-shortener` руками |
+| `/ready` → `503`, `/health` → `200` | Недоступны PG или Redis | `pg_isready -h 127.0.0.1`; `redis-cli ping` |
+| `connection refused` к PG | Кластер не поднят | `sudo systemctl status postgresql` |
+| `password authentication failed` | Неверный пароль/роль в DSN | `PGPASSWORD=... psql -h 127.0.0.1 -U urlshortener -d urlshortener_db -c 'select 1'` |
+| `NOAUTH` / `WRONGPASS` в Redis | Не тот ACL-пользователь/пароль | `redis-cli ACL GETUSER urlshortener` |
+| `start request repeated too quickly` | Цикл падений исчерпал `StartLimitBurst` | `sudo systemctl reset-failed petproject` после починки причины |
+| Редирект `200` вместо `302` | alias не найден, но ошибка не обёрнута `%w` | Проверить `errors.Is(err, storage.ErrURLNotFound)` в коде |
+| Кэш не инвалидируется | Нет `DEL` на POST/DELETE | `redis-cli --scan --pattern 'cache:*'`; проверить код |
+
+## 14.2. Шпаргалка команд
+
+```bash
+# --- Статус ---
+systemctl status petproject postgresql redis-server nginx --no-pager
+systemctl is-active petproject postgresql redis-server nginx
+
+# --- Логи ---
+sudo journalctl -u petproject -f
+sudo journalctl -u petproject -p err --since "1 hour ago"
+sudo tail -f /var/log/nginx/petproject.error.log
+
+# --- Порты и сеть ---
+sudo ss -tulpn
+sudo ufw status verbose
+
+# --- База ---
+pg_isready -h 127.0.0.1 -p 5432
+sudo -u postgres psql -d urlshortener_db -c 'SELECT count(*) FROM url;'
+
+# --- Кэш ---
+redis-cli INFO memory | grep used_memory_human
+redis-cli --scan --pattern 'cache:*' | head
+
+# --- Сервис ---
+curl -s http://127.0.0.1:8000/health
+curl -s http://127.0.0.1:8000/ready
+/opt/petproject/app/smoke-test.sh
+```
+
+## 14.3. Что должно работать после перезагрузки ВМ
+
+```bash
+# [VM] через минуту после reboot
+systemctl is-active petproject postgresql redis-server nginx
+# ожидаемо: active active active active
+
+curl -s http://127.0.0.1/ready
+curl -k https://127.0.0.1/health
+```
+
+## 14.4. Критерии приёмки (Definition of Done) Слоя 2
+
+**Функциональные**
+
+- [ ] `POST /` создаёт ссылку, `GET /{alias}` отвечает `302` с корректным `Location`
+- [ ] `DELETE /{alias}` удаляет и возвращает `404` на повторный `GET`
+- [ ] `GET /health` не зависит от PG/Redis; `GET /ready` проверяет оба
+- [ ] Данные лежат в PostgreSQL; `GET` обслуживается через cache-aside
+- [ ] Инвалидация кэша на `POST` и `DELETE` подтверждена
+
+**Надёжность и процессы**
+
+- [ ] Graceful shutdown: `systemctl stop` завершает процесс с кодом 0 в пределах `TimeoutStopSec`
+- [ ] `Restart=always` подтверждён через `kill -9` (PID меняется, `NRestarts` растёт)
+- [ ] Лимиты `MemoryMax`/`TasksMax`/`CPUQuota` видны в `/sys/fs/cgroup/...`
+- [ ] `smoke-test.sh` проходит целиком, включая деградацию без Redis
+- [ ] `deploy.sh` выполняет атомарную подмену и сам проверяет результат
+
+**Безопасность**
+
+- [ ] Пароли только в `/opt/petproject/.env` (600, `appsvc`), `.env` не в git
+- [ ] В git нет паролей: `config/local.yaml` с `myuser`/`mypass` удалён
+- [ ] `storage/*.db` и `local.env` не отслеживаются git
+- [ ] Наружу открыты только 22/80/443; PG и Redis — только loopback
+- [ ] Процесс работает от `appsvc`, юнит содержит полный набор hardening-флагов
+
+**Инженерная культура**
+
+- [ ] Есть `docs/STATE.md`, `docs/DECISIONS.md`, `docs/MIGRATION.sqlite-to-pg.md`
+- [ ] Миграция выполнена с верификацией: совпали count и контрольная сумма
+- [ ] Бэкап PG проверен восстановлением, а не только созданием
+
+## 14.5. Итоговая команда «проверить всё»
+
+```bash
+# [VM]
+systemctl is-active petproject postgresql redis-server nginx \
+  && /opt/petproject/app/smoke-test.sh \
+  && curl -fsS http://127.0.0.1/ready >/dev/null \
+  && echo "ALL GREEN"
+```
+
+---
+
+# Приложение А. Вопросы, которые зададут на собеседовании
+
+1. **Почему pgx, а не `database/sql` + драйвер?** `pgx/v5` даёт нативный протокол,
+   `pgxpool` с настройками пула и меньше аллокаций; `CGO_ENABLED=0` — статический бинарник.
+2. **Почему `ProtectSystem=strict`, а не просто отдельный пользователь?** Пользователь
+   ограничивает права, hardening — доступ к ФС и ядру. Это разные слои.
+3. **Зачем `MemorySwapMax=0`?** Чтобы отказ по памяти был явным и локальным
+   (OOM-kill в своей cgroup), а не «всё зависло» из-за свопа.
+4. **Чем liveness отличается от readiness?** Liveness — «процесс жив, рестартить не надо».
+   Readiness — «готов принимать трафик» (PG и Redis доступны). Смешивать нельзя.
+5. **Что произойдёт при падении Redis?** Cache-aside деградирует до PostgreSQL: чтение
+   продолжает работать, latency растёт, `/ready` сигналит о нездоровье зависимости.
+6. **Как убедиться, что миграция прошла корректно?** Совпадение count и детерминированной
+   контрольной суммы (`alias|url` по порядку), плюс ручная сверка 3–5 записей.
+7. **Почему `SystemCallArchitectures=native` и `RestrictAddressFamilies`?** Сокращают
+   поверхность атаки: нет 32-битного ABI-обхода, нет лишних семейств сокетов.
