@@ -823,9 +823,20 @@ nginx -v
 sudo rm -f /etc/nginx/sites-enabled/default   # иначе перехватит default_server
 ```
 
-## 9.2. Конфигурация `/etc/nginx/sites-available/petproject`
+## 9.2. Конфигурация
+
+Источник правды — файлы в репозитории, они копируются на ВМ при установке:
+
+```
+nginx/sites-available/petproject          -> /etc/nginx/sites-available/petproject
+nginx/snippets/petproject-locations.conf  -> /etc/nginx/snippets/petproject-locations.conf
+static/index.html                         -> /opt/petproject/app/static/index.html
+```
+
+Общие `location` вынесены в snippet: иначе их пришлось бы дублировать между :80 и :443.
 
 ```nginx
+# /etc/nginx/sites-available/petproject
 upstream petproject_backend {
     server 127.0.0.1:8000 max_fails=3 fail_timeout=10s;
     keepalive 16;
@@ -839,46 +850,75 @@ server {
 
     access_log /var/log/nginx/petproject.access.log;
     error_log  /var/log/nginx/petproject.error.log warn;
-
     client_max_body_size 1m;
 
-    # Статику отдаёт сам Nginx. Префикс /static/ выбран намеренно:
-    # корень "/" занят API (POST /) и редиректами GET /{alias}.
-    location /static/ {
-        alias /opt/petproject/app/static/;
-        try_files $uri =404;
-        access_log off;
-        expires 1h;
-    }
-
-    location / {
-        proxy_pass http://petproject_backend;
-        proxy_http_version 1.1;
-
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header Connection        "";
-
-        proxy_connect_timeout 5s;
-        proxy_send_timeout    60s;
-        proxy_read_timeout    60s;
-
-        proxy_buffering on;
-        proxy_buffers 16 16k;
-        proxy_busy_buffers_size 32k;
-    }
-
-    location = /nginx-health {
-        access_log off;
-        default_type text/plain;
-        return 200 "ok\n";
-    }
+    include /etc/nginx/snippets/petproject-locations.conf;
 
     client_body_timeout 15s;
     client_header_timeout 15s;
     send_timeout 30s;
+}
+
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name _;
+    server_tokens off;
+
+    ssl_certificate     /etc/ssl/certs/petproject.crt;
+    ssl_certificate_key /etc/ssl/private/petproject.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+    access_log /var/log/nginx/petproject.access.log;
+    error_log  /var/log/nginx/petproject.error.log warn;
+    client_max_body_size 1m;
+
+    include /etc/nginx/snippets/petproject-locations.conf;
+
+    client_body_timeout 15s;
+    client_header_timeout 15s;
+    send_timeout 30s;
+}
+```
+
+```nginx
+# /etc/nginx/snippets/petproject-locations.conf — общие location для :80 и :443
+
+# Статику отдаёт сам Nginx. Префикс /static/ выбран намеренно:
+# корень "/" занят API (POST /) и редиректами GET /{alias}.
+location /static/ {
+    alias /opt/petproject/app/static/;
+    try_files $uri =404;
+    access_log off;
+    expires 1h;
+}
+
+location / {
+    proxy_pass http://petproject_backend;
+    proxy_http_version 1.1;
+
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Connection        "";
+
+    proxy_connect_timeout 5s;
+    proxy_send_timeout    60s;
+    proxy_read_timeout    60s;
+
+    proxy_buffering on;
+    proxy_buffers 16 16k;
+    proxy_busy_buffers_size 32k;
+}
+
+location = /nginx-health {
+    access_log off;
+    default_type text/plain;
+    return 200 "ok\n";
 }
 ```
 
@@ -929,26 +969,13 @@ sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
 sudo chmod 600 /etc/ssl/private/petproject.key
 ```
 
-```nginx
-server {
-    listen 443 ssl default_server;
-    listen [::]:443 ssl default_server;
-    server_name _;
-
-    ssl_certificate     /etc/ssl/certs/petproject.crt;
-    ssl_certificate_key /etc/ssl/private/petproject.key;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_ciphers         HIGH:!aNULL:!MD5;
-    ssl_session_cache   shared:SSL:10m;
-    ssl_session_timeout 10m;
-
-    # location-блоки — те же, что на :80
-}
-```
+Сервер :443 уже описан в `sites-available/petproject` (§9.2) и использует тот же snippet.
+Важно: сертификат должен существовать **до** `nginx -t`, иначе проверка конфигурации упадёт.
 
 ```bash
 sudo nginx -t && sudo systemctl reload nginx
 curl -k https://127.0.0.1/health
+curl -k -s https://192.168.56.101/nginx-health
 ```
 
 Let's Encrypt на стенде невозможен: нет публичного домена и внешнего 80/443. Для локального
