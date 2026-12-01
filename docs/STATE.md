@@ -5,7 +5,7 @@
 
 ```yaml
 layer: 2
-step: S9 / S10 — миграция данных SQLite → PostgreSQL
+step: S10 / S10 — финальная приёмка по DoD
 updated: 2026-12-02
 repo: /mnt/storage/PetP-server/url_shortener/url-shortener
 git_branch: main
@@ -29,6 +29,7 @@ postgresql:
   database: urlshortener_db
   role: urlshortener (scram-sha-256)
   listen: 127.0.0.1:5432
+  data: "20 строк, перенесены из SQLite (CHECKSUM OK)" 
 
 redis:
   version: 8.0.5
@@ -76,8 +77,8 @@ app_runtime:
 | Шаг | Содержание |
 |---|---|
 | S8 | `deploy.sh` (проверки, бэкап, атомарная подмена `install`+`mv`, рестарт, smoke-тест) и `smoke-test.sh` (`--insecure` для самоподписанного TLS, `--with-cache`, `--with-degradation`) |
-| S9 | **Сейчас:** миграция SQLite→PG: `sqlite3` на ВМ, источник данных (сид), `scripts/migrate-sqlite-to-pg.sh`, сверка count + контрольной суммы, проверка alias от приложения |
-| S10 | Финальная приёмка по DoD (`RUNBOOK.md` §14.4) |
+| S9 | Миграция SQLite→PG: 20 записей (2 реальные + 18 со спецсимволами), `COUNT OK`, `CHECKSUM OK` (`de55cd58…` с обеих сторон), 9 alias проверены через HTTPS, значения попали в кэш |
+| S10 | **Сейчас:** перезагрузка ВМ (всё должно встать само), `kill -9` → рост `NRestarts`, полный `smoke-test.sh --insecure --with-cache`, сверка с DoD (`RUNBOOK.md` §14.4) |
 
 ### Подтверждено по S8
 
