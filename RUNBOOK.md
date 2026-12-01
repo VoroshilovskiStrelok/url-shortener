@@ -375,72 +375,102 @@ redis-server --version
 # --- Сеть: только loopback ---
 bind 127.0.0.1 -::1
 protected-mode yes
-port 6379
-timeout 0
-tcp-keepalive 300
 
 # --- Память: без потолка Redis съест RAM, и OOM-killer убьёт соседей ---
 maxmemory 256mb
 maxmemory-policy allkeys-lru
-maxmemory-samples 5
 
 # --- Персистентность ---
 appendonly yes
-appendfilename "appendonly.aof"
-appendfsync everysec
-
-# --- Логи: в stdout → systemd → journald, единый источник ---
-loglevel notice
-logfile ""
-supervised no
-
-# --- Производительность: удаление большого ключа не блокирует остальных ---
-lazyfree-lazy-eviction yes
-lazyfree-lazy-expire yes
-lazyfree-lazy-server-del yes
 ```
 
-Пароль в файле **не храним** — он задаётся через ACL и живёт в `.env` (§5.3).
-`allkeys-lru` — правильная политика для кэша: лучше потерять запись кэша, чем вернуть ошибку.
+Остальные директивы (`port`, `timeout`, `supervised`, `logfile`, `appendfsync`, `save`)
+оставляем такими, как в дистрибутиве: они согласованы с systemd-юнитом
+`redis-server.service`. Правка `supervised`/`logfile` вслепую ломает `Type=notify`, и юнит
+не дождётся `READY=1`. `allkeys-lru` — правильная политика для кэша: лучше потерять запись
+кэша, чем вернуть ошибку.
 
-## 5.3. ACL: отдельный пользователь приложения
+## 5.3. ACL: пользователи приложения и администратора
+
+ACL задаём **в конфигурационном файле**, а не через `redis-cli ACL SETUSER`: пользователи,
+созданные в рантайме, не переживают перезапуск — после рестарта `default` снова окажется
+включённым, и анонимный доступ вернётся.
 
 ```bash
-# [VM] Пароль приложения — свой, не админский
-APP_REDIS_PASS="$(# Только [0-9a-f]: base64 может дать «/» и «+», которые ломают DSN/ACL и shell
-openssl rand -hex 24)"
-echo "$APP_REDIS_PASS"        # сохранить в /opt/petproject/.env, в git не коммитить
+# [VM]
+APP_REDIS_PASS="$(openssl rand -hex 24)"     # только [0-9a-f]: безопасно для ACL и shell
+ADMIN_REDIS_PASS="$(openssl rand -hex 24)"
 
-# Redis 6.0+: пароль задаётся ACL-пользователем, а не requirepass
-redis-cli ACL SETUSER urlshortener on ">$APP_REDIS_PASS" ~cache:* +@read +@write +ping +del +set +get +setex +ttl
-redis-cli ACL LIST
-redis-cli ACL GETUSER urlshortener
-redis-cli ACL SETUSER default off      # админ входит как redis-cli --user admin
+sudo cp -a /etc/redis/redis.conf "/etc/redis/redis.conf.$(date +%F-%H%M)"
+sudo sed -i -E '/^[[:space:]]*(bind|protected-mode|maxmemory|maxmemory-policy|appendonly)[[:space:]]/d' /etc/redis/redis.conf
+sudo sed -i -E '/^[[:space:]]*user[[:space:]]+(default|admin|urlshortener)\b/d' /etc/redis/redis.conf
+sudo tee -a /etc/redis/redis.conf >/dev/null <<EOF
+bind 127.0.0.1 -::1
+protected-mode yes
+maxmemory 256mb
+maxmemory-policy allkeys-lru
+appendonly yes
+
+# ACL: анонимных подключений нет
+user default off
+# администратор — для диагностики; пароль восстанавливается из этого файла
+user admin on >${ADMIN_REDIS_PASS} ~* &* +@all
+# приложение: только своё пространство ключей и только чтение/запись
+user urlshortener on >${APP_REDIS_PASS} ~cache:* +@read +@write +ping +hello +client|setinfo
+EOF
+
+sudo systemctl restart redis-server
+
+# Пароль приложения -> .env (в git не попадает)
+sudo sed -i '/^REDIS_/d' /opt/petproject/.env
+printf 'REDIS_ADDR=127.0.0.1:6379\nREDIS_PASSWORD=%s\n' "$APP_REDIS_PASS" \
+  | sudo tee -a /opt/petproject/.env >/dev/null
 ```
 
 Что это даёт:
 
-* отдельный пользователь `urlshortener` — пароль приложения не равен админскому;
-* `~cache:*` — приложение физически не может трогать чужие ключи;
-* `+@read +@write` — нельзя `CONFIG SET`, `FLUSHALL`, `SHUTDOWN`, `MODULE LOAD`;
-* `default off` — анонимных подключений нет.
+* `user default off` — анонимных подключений нет вообще;
+* `~cache:*` — приложение физически не может читать или писать чужие ключи;
+* `+@read +@write` — недоступны `CONFIG SET`, `FLUSHALL`, `SHUTDOWN`, `MODULE LOAD`;
+* `+hello` и `+client|setinfo` — служебные команды, которые `go-redis` v9 отправляет при
+  установлении соединения (RESP3 и идентификация клиента). Без них приложение не подключится;
+* отдельный `admin` — диагностика без правки конфигурации.
 
-> `redis-cli -a ПАРОЛЬ` виден в `ps` всем пользователям. Используйте переменную
-> `REDISCLI_AUTH` (Redis ≥ 6.2 можно и `--askpass`).
+> `redis-cli -a ПАРОЛЬ` виден в `ps` всем пользователям. Используйте `REDISCLI_AUTH`.
+> Пароль администратора восстанавливается из файла:
+> `sudo sed -n 's/^user admin on >\([^ ]*\).*/\1/p' /etc/redis/redis.conf`
 
 ## 5.4. Проверка
 
 ```bash
 # [VM]
-sudo systemctl restart redis-server
-REDISCLI_AUTH="$APP_REDIS_PASS" redis-cli --user urlshortener ping    # PONG
+ADMIN_PASS="$(sudo sed -n 's/^user admin on >\([^ ]*\).*/\1/p' /etc/redis/redis.conf)"
+APP_PASS="$(sudo sed -n 's/^user urlshortener on >\([^ ]*\).*/\1/p' /etc/redis/redis.conf)"
 
-redis-cli INFO server | grep -E 'redis_version|redis_mode'
-redis-cli INFO memory | grep -E 'used_memory_human|maxmemory_human'
-redis-cli INFO stats  | grep -E 'keyspace_hits|keyspace_misses'
+# 1) Подключение приложения и базовые операции
+REDISCLI_AUTH="$APP_PASS" redis-cli --user urlshortener ping          # PONG
+REDISCLI_AUTH="$APP_PASS" redis-cli --user urlshortener set cache:smoke ok
+REDISCLI_AUTH="$APP_PASS" redis-cli --user urlshortener get cache:smoke
+REDISCLI_AUTH="$APP_PASS" redis-cli --user urlshortener del cache:smoke
 
-# Только loopback
+# 2) Границы прав: чужой ключ и админская команда должны быть запрещены
+REDISCLI_AUTH="$APP_PASS" redis-cli --user urlshortener set other:key 1   # ожидаем NOPERM
+REDISCLI_AUTH="$APP_PASS" redis-cli --user urlshortener info server       # ожидаем NOPERM
+
+# 3) Анонимный доступ запрещён
+redis-cli ping                                                            # ожидаем NOAUTH
+
+# 4) Версия, память, список пользователей — от администратора
+REDISCLI_AUTH="$ADMIN_PASS" redis-cli --user admin INFO server | grep -E 'redis_version|redis_mode'
+REDISCLI_AUTH="$ADMIN_PASS" redis-cli --user admin INFO memory | grep -E 'used_memory_human|maxmemory_human'
+REDISCLI_AUTH="$ADMIN_PASS" redis-cli --user admin ACL LIST
+
+# 5) Только loopback
 sudo ss -tlnp | grep 6379        # 127.0.0.1:6379, не 0.0.0.0
+
+# 6) Права переживают перезапуск (иначе default снова включится)
+sudo systemctl restart redis-server
+REDISCLI_AUTH="$APP_PASS" redis-cli --user urlshortener ping          # снова PONG
 ```
 
 ---
@@ -1058,13 +1088,13 @@ echo
 |---|---|---|
 | `502 Bad Gateway` из Nginx | Приложение не слушает `127.0.0.1:8000` | `sudo journalctl -u petproject -n 50`; `sudo ss -tlnp \| grep 8000` |
 | `unit is not active`, рестарты по кругу | Ошибка конфига/DSN, процесс падает на старте | `sudo journalctl -u petproject -n 100`; `sudo -u appsvc ... ./url-shortener` руками |
-| `/ready` → `503`, `/health` → `200` | Недоступны PG или Redis | `pg_isready -h 127.0.0.1`; `redis-cli ping` |
+| `/ready` → `503`, `/health` → `200` | Недоступны PG или Redis | `pg_isready -h 127.0.0.1`; `redis-cli --user admin` с `REDISCLI_AUTH` |
 | `connection refused` к PG | Кластер не поднят | `sudo systemctl status postgresql` |
 | `password authentication failed` | Неверный пароль/роль в DSN | `PGPASSWORD=... psql -h 127.0.0.1 -U urlshortener -d urlshortener_db -c 'select 1'` |
-| `NOAUTH` / `WRONGPASS` в Redis | Не тот ACL-пользователь/пароль | `redis-cli ACL GETUSER urlshortener` |
+| `NOAUTH` / `WRONGPASS` в Redis | Не тот ACL-пользователь/пароль | `REDISCLI_AUTH=... redis-cli --user admin ACL LIST` |
 | `start request repeated too quickly` | Цикл падений исчерпал `StartLimitBurst` | `sudo systemctl reset-failed petproject` после починки причины |
 | Редирект `200` вместо `302` | alias не найден, но ошибка не обёрнута `%w` | Проверить `errors.Is(err, storage.ErrURLNotFound)` в коде |
-| Кэш не инвалидируется | Нет `DEL` на POST/DELETE | `redis-cli --scan --pattern 'cache:*'`; проверить код |
+| Кэш не инвалидируется | Нет `DEL` на POST/DELETE | `redis-cli --user admin --scan --pattern 'cache:*'`; проверить код |
 
 ## 14.2. Шпаргалка команд
 
@@ -1087,8 +1117,10 @@ pg_isready -h 127.0.0.1 -p 5432
 sudo -u postgres psql -d urlshortener_db -c 'SELECT count(*) FROM url;'
 
 # --- Кэш ---
-redis-cli INFO memory | grep used_memory_human
-redis-cli --scan --pattern 'cache:*' | head
+# --- Кэш (все команды — от администратора: default отключён) ---
+ADMIN_PASS="$(sudo sed -n 's/^user admin on >\([^ ]*\).*/\1/p' /etc/redis/redis.conf)"
+REDISCLI_AUTH="$ADMIN_PASS" redis-cli --user admin INFO memory | grep used_memory_human
+REDISCLI_AUTH="$ADMIN_PASS" redis-cli --user admin --scan --pattern 'cache:*' | head
 
 # --- Сервис ---
 curl -s http://127.0.0.1:8000/health

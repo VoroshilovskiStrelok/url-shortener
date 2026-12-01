@@ -5,44 +5,56 @@
 
 ```yaml
 layer: 2
-step: S3 / S10 — установка PostgreSQL 18 на ВМ
+step: S4 / S10 — установка и настройка Redis 8.0.5 на ВМ
 updated: 2026-12-01
 repo: /mnt/storage/PetP-server/url_shortener/url-shortener
 git_branch: main
 code_build: OK (CGO_ENABLED=0, go vet чист, go test ./... — все пакеты OK)
-runtime_verified: НЕТ — PostgreSQL и Redis на стенде ещё не поднимались
+runtime_verified: НЕТ — приложение на стенде ещё не запускалось (шаг S5)
 
 vm:
   name: ubuntuNik
-  hypervisor_host: home-jump           # VirtualBox 7.2.22, ВМ запущена headless
+  hypervisor_host: home-jump           # VirtualBox 7.2.22, запущена headless
   disk: /mnt/storage/ubuntuvm/ubuntuNik/ubuntuNik.vdi
-  os: Ubuntu 26.04.1 LTS "resolute"    # НЕ 22.04, как было в исходном описании
+  os: Ubuntu 26.04.1 LTS "resolute"
   kernel: 7.0.0-44-generic
-  ip_hostonly: 192.168.56.101          # enp0s8, host-only; enp0s3 = NAT 10.0.2.15
+  ip_hostonly: 192.168.56.101          # enp0s8; enp0s3 = NAT 10.0.2.15
   user: petprojectubuntu
   sudo: требует пароль -> привилегированные команды выполняет владелец
+  access: агент ходит по ключу Ed25519 владельца (добавлен в authorized_keys)
   resources: 5 vCPU, 3.4 GB RAM, 25 GB disk (12 GB свободно)
-  installed: nginx 1.28.3 (active), ssh (active), ufw (active), git
-  absent: postgresql, redis-server, go, psql, sqlite3, redis-cli
-  users: appsvc (uid 997), petproject-dev (gid 1001, члены: petprojectubuntu, appsvc)
-  app_dir: /opt/petproject/app (appsvc:petproject-dev, setgid, 2775)
-  env_file: /opt/petproject/.env — ещё НЕ создан
-  snapshots_dir: /mnt/storage/ubuntuvm/ubuntuNik/Snapshots/ (снят снапшот 01.12 17:36)
+
+postgresql:
+  version: 18
+  cluster: "18 main 5432 online postgres /var/lib/postgresql/18/main"
+  database: urlshortener_db
+  role: urlshortener                   # LOGIN, scram-sha-256
+  listen: 127.0.0.1:5432               # только loopback, проверено ss
+  password_encryption: scram-sha-256
+  pg_hba_loopback: "host all all 127.0.0.1/32 scram-sha-256"
+
+env_file:
+  path: /opt/petproject/.env
+  mode: "600 appsvc:appsvc"
+  contains: [DATABASE_URL]
+  pending: [REDIS_ADDR, REDIS_PASSWORD, HTTP_ADDR, HTTP_USER, HTTP_PASSWORD, LOG_LEVEL]
+
+redis:
+  installed: нет
+  planned: "redis-server 8.0.5 из штатного apt"
 ```
 
 ## Закрыто
 
-| Шаг | Что сделано | Артефакт |
+| Шаг | Что сделано | Проверка / артефакт |
 |---|---|---|
-| S0 | RUNBOOK v2 под Go + PG + Redis; файлы состояния | `RUNBOOK.md`, `docs/*` |
-| S0 | RUNBOOK приведён к фактической ОС: Ubuntu 26.04, PostgreSQL 18, Redis 8.0.5, Nginx 1.28.3 | `RUNBOOK.md` |
-| S1 | `.gitignore` закрывает `local.env`, `storage/*.db`, дампы, CSV; из индекса убраны `storage/storage.db` и `local.env` | `.gitignore` |
-| S2 | `mattn/go-sqlite3` → `jackc/pgx/v5` + `pgxpool`; добавлен `redis/go-redis/v9` и cache-aside | `internal/storage/postgres/`, `internal/cache/`, `internal/service/` |
-| S2 | Конфиг — переменные окружения; `/health` (liveness) и `/ready` (PG + Redis); `DELETE /{alias}` + BasicAuth; graceful shutdown | `internal/config/`, `internal/http-server/handlers/`, `cmd/url-shortener/main.go` |
-| S2 | Исправлена обёртка ошибок (`%w`): отсутствующий alias → 404 | `redirect.go`, `postgres.go` |
-| S2 | Тесты: cache-aside (5), DELETE (3), редирект 404 | `internal/service/url_test.go`, `remove_test.go`, `redirect_test.go` |
-| S2 | Скрипт миграции и README с командами сборки | `scripts/migrate-sqlite-to-pg.sh`, `README.md` |
-| — | Агенту открыт доступ на ВМ по ключу; ВМ запущена, host-only сеть поднята | — |
+| S0 | RUNBOOK v2 + файлы состояния; руководство приведено к фактической ОС (26.04, PG 18, Redis 8, Nginx 1.28.3) | `RUNBOOK.md`, `docs/*` |
+| S1 | `.gitignore` дополнен; `storage/storage.db` и `local.env` убраны из индекса | `git ls-files` чист |
+| S2 | PostgreSQL-драйвер `pgx/v5` + `pgxpool`, Redis-клиент `go-redis/v9`, cache-aside, env-конфиг, `/health` + `/ready`, `DELETE`, graceful shutdown, фикс `%w` | сборка + `go vet` + тесты |
+| S3 | Установлен PostgreSQL 18, созданы роль `urlshortener` и БД `urlshortener_db` | `pg_lsclusters` → 18 main online |
+| S3 | `DATABASE_URL` записан в `/opt/petproject/.env` (600, appsvc) | `ls -l` → `-rw------- appsvc appsvc` |
+| S3 | Проверки: шифрование паролей, `pg_hba`, TCP-подключение под ролью, только loopback | `scram-sha-256`; `urlshortener \| urlshortener_db`; `127.0.0.1:5432` |
+| — | Удалён дубликат `docs/RUNBOOK.md` (устаревшая копия) | `docs/` содержит только STATE/DECISIONS/MIGRATION |
 
 ## Отложено по решению владельца
 
@@ -54,9 +66,8 @@ vm:
 
 | Шаг | Содержание |
 |---|---|
-| S3 | **Сейчас:** PostgreSQL 18: роль `urlshortener`, БД `urlshortener_db`, `pg_hba`, `DATABASE_URL` в `/opt/petproject/.env`, проверка TCP |
-| S4 | Redis 8.0.5: `redis.conf` (loopback, `maxmemory`), ACL-пользователь, проверка |
-| S5 | Сборка `CGO_ENABLED=0` на bastion → доставка на ВМ → **первая проверка рантайма** |
+| S4 | **Сейчас:** Redis 8.0.5 — `redis.conf` (loopback, `maxmemory`), ACL (`default off` + `admin` + `urlshortener`), `REDIS_*` в `.env`, проверка прав и перезапуска |
+| S5 | Сборка `CGO_ENABLED=0` на bastion → доставка на ВМ → **первый запуск приложения** и проверка эндпоинтов |
 | S6 | `petproject.service`: hardening, лимиты, проверка `kill -9` и cgroup |
 | S7 | Nginx: reverse proxy на 127.0.0.1:8000, статика `/static/`, TLS |
 | S8 | `deploy.sh` + `smoke-test.sh` |
@@ -65,10 +76,10 @@ vm:
 
 ## Предупреждения для следующей сессии
 
-- **`runtime_verified: НЕТ`.** Проверены компиляция, `go vet` и unit-тесты. Реального запуска
-  против PostgreSQL и Redis не было — это шаг S5.
+- **`runtime_verified: НЕТ`.** Приложение ни разу не запускалось против реальных PG и Redis —
+  это шаг S5. До него нельзя утверждать, что интеграция работает.
 - `sudo` на ВМ требует пароль: привилегированные команды выполняет владелец, агент готовит блоки.
-- Снапшот перед любым риском делает человек. Текущий снапшот снят 01.12 перед изменениями.
-- Собирать бинарник на bastion (`GOOS=linux GOARCH=amd64 CGO_ENABLED=0`); Go из `apt` не
-  подходит — модуль требует `go 1.26`.
+- `user default off` в Redis означает, что для диагностики нужен `--user admin`
+  (пароль восстанавливается из `/etc/redis/redis.conf`, см. RUNBOOK §5.4).
+- Снапшот перед любым риском делает человек. Актуальный снапшот снят 01.12.
 - Перед реальным деплоем напомнить про `config/local.yaml`.
