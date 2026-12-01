@@ -5,7 +5,7 @@
 
 ```yaml
 layer: 2
-step: S10 / S10 — финальная приёмка по DoD
+step: S10 закрыт — Слой 2 завершён
 updated: 2026-12-02
 repo: /mnt/storage/PetP-server/url_shortener/url-shortener
 git_branch: main
@@ -78,7 +78,7 @@ app_runtime:
 |---|---|
 | S8 | `deploy.sh` (проверки, бэкап, атомарная подмена `install`+`mv`, рестарт, smoke-тест) и `smoke-test.sh` (`--insecure` для самоподписанного TLS, `--with-cache`, `--with-degradation`) |
 | S9 | Миграция SQLite→PG: 20 записей (2 реальные + 18 со спецсимволами), `COUNT OK`, `CHECKSUM OK` (`de55cd58…` с обеих сторон), 9 alias проверены через HTTPS, значения попали в кэш |
-| S10 | **Сейчас:** перезагрузка ВМ пройдена (все службы встали сами, снаружи `200`); осталось: `kill -9` → рост `NRestarts`, код выхода при `systemctl stop`, полный `smoke-test.sh --insecure --with-cache` |
+| S10 | Перезагрузка (службы встали сами), `kill -9` → `NRestarts=1`, `systemctl stop` → `ExecMainStatus=0`, оба smoke-прогона `PASS`, 20 строк на месте. Приёмка: 16/17, не выполнен только drill восстановления бэкапа PG |
 
 ### Подтверждено по S8
 

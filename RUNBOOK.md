@@ -1170,7 +1170,7 @@ curl -k https://127.0.0.1/health
 
 **Надёжность и процессы**
 
-- [ ] Graceful shutdown: `systemctl stop` завершает процесс с кодом 0 в пределах `TimeoutStopSec`
+- [x] Graceful shutdown: `systemctl stop` завершает процесс с кодом 0 в пределах `TimeoutStopSec` (`ExecMainStatus=0`, `Result=success`)
 - [x] `Restart=always` подтверждён через `kill -9` (PID меняется, `NRestarts` растёт)
 - [x] Лимиты `MemoryMax`/`TasksMax`/`CPUQuota` видны в `/sys/fs/cgroup/...`
 - [x] `smoke-test.sh` проходит целиком, включая деградацию без Redis

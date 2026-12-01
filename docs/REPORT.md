@@ -20,7 +20,7 @@
 | Управление процессом | systemd-юнит `petproject.service`: `User=appsvc`, hardening, лимиты cgroups |
 | Проверка | `smoke-test.sh` + `deploy.sh`, сквозной прогон и перезагрузка ВМ |
 | Миграция данных | 20 записей SQLite → PostgreSQL, `count` и контрольная сумма совпали |
-| Критерии приёмки | 15 из 17 подтверждены, 2 явно оставлены невыполненными (см. §7) |
+| Критерии приёмки | 16 из 17 подтверждены, 1 явно оставлен невыполненным (см. §7) |
 
 Наружу открыты только `22/80/443`. PostgreSQL и Redis слушают исключительно `127.0.0.1`.
 
@@ -107,8 +107,10 @@ Windows/браузер ──► Nginx :80/:443 ──► url-shortener (Go, sys
 
 | Пункт | Почему |
 |---|---|
-| Graceful shutdown при `systemctl stop` с проверкой кода выхода | Косвенно подтверждён (`server stopped gracefully` по `SIGTERM`), но код выхода systemd явно не снимался |
-| Бэкап PostgreSQL с проверкой восстановления | Процедура описана в `RUNBOOK.md` §4.5, но `pg_dump`/`pg_restore` на стенде не прогонялись |
+| Бэкап PostgreSQL с проверкой восстановления | Процедура описана в `RUNBOOK.md` §4.5, но `pg_dump`/`pg_restore` на стенде не прогонялись. «Бэкап, который не восстанавливали, — это не бэкап» |
+
+Graceful shutdown проверен в финальной приёмке: `systemctl stop` даёт `ExecMainStatus=0`,
+`ExecMainCode=0`, `Result=success`, в журнале — `server stopped gracefully` до истечения `TimeoutStopSec`.
 
 Отдельно: перед публикацией репозитория нужно сменить учётные данные — пароль из
 удалённого `config/local.yaml` остаётся в истории git.
