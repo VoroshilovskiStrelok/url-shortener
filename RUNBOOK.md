@@ -35,6 +35,10 @@ snapshots: [petproject-clean, acceptance-test]
 > (`apt`, `systemctl`, запись в `/opt/petproject`, правки в `/etc`) выполняет владелец:
 > агент готовит блоки команд, владелец запускает их и присылает вывод. Снапшот делает
 > только человек, и только он снимается перед риском.
+>
+> **Длинные блоки запускать в `tmux`.** Обрыв SSH посреди `apt install` или между
+> генерацией пароля и записью `.env` оставляет систему в половинчатом состоянии.
+> `tmux new -s deploy` перед вставкой блока, `tmux attach -t deploy` после обрыва.
 
 **Что изменилось против RUNBOOK v1.** Удалено всё Python-специфичное: `venv`, `pip`,
 `requirements.txt`, `uvicorn`, `main.py`, Swagger из коробки, Telegram-автоматизация,
@@ -1095,6 +1099,7 @@ echo
 | `start request repeated too quickly` | Цикл падений исчерпал `StartLimitBurst` | `sudo systemctl reset-failed petproject` после починки причины |
 | Редирект `200` вместо `302` | alias не найден, но ошибка не обёрнута `%w` | Проверить `errors.Is(err, storage.ErrURLNotFound)` в коде |
 | Кэш не инвалидируется | Нет `DEL` на POST/DELETE | `redis-cli --user admin --scan --pattern 'cache:*'`; проверить код |
+| Скрипт молча обрывается на середине, без сообщения об ошибке | `set -euo pipefail` + `команда \| head`: `head` закрывает канал, команда получает SIGPIPE, `pipefail` возвращает 141 и `set -e` завершает скрипт | убрать `\| head` или добавить `\|\| true`; проверить `echo $?` |
 
 ## 14.2. Шпаргалка команд
 
