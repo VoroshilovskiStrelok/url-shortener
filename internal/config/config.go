@@ -26,6 +26,10 @@ type Config struct {
 
 	// --- Redis ---
 	RedisAddr     string `env:"REDIS_ADDR" env-default:"127.0.0.1:6379"`
+	// RedisUser — имя ACL-пользователя. Дефолт "urlshortener" не случаен: без имени
+	// go-redis отправляет AUTH <password> и аутентифицируется как пользователь default,
+	// который на стенде выключен (WRONGPASS).
+	RedisUser     string `env:"REDIS_USER" env-default:"urlshortener"`
 	RedisPassword string `env:"REDIS_PASSWORD"`
 	RedisDB       int    `env:"REDIS_DB" env-default:"0"`
 

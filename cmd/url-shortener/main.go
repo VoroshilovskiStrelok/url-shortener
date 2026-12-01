@@ -66,7 +66,7 @@ func run() error {
 	log.Info("postgres connected")
 
 	// --- Redis (кэш) ---
-	redisCache := cache.New(cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB, cfg.CacheTTL, log)
+	redisCache := cache.New(cfg.RedisAddr, cfg.RedisUser, cfg.RedisPassword, cfg.RedisDB, cfg.CacheTTL, log)
 	defer func() {
 		if err := redisCache.Close(); err != nil {
 			log.Warn("failed to close redis client", sl.Err(err))
@@ -77,7 +77,10 @@ func run() error {
 	if err := redisCache.Ping(ctx); err != nil {
 		log.Warn("redis is not available, running without cache", sl.Err(err))
 	} else {
-		log.Info("redis connected", slog.String("cache_ttl", cfg.CacheTTL.String()))
+		log.Info("redis connected",
+			slog.String("user", cfg.RedisUser),
+			slog.String("cache_ttl", cfg.CacheTTL.String()),
+		)
 	}
 
 	urlService := service.New(db, redisCache, log)

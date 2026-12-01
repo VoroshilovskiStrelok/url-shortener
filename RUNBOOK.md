@@ -435,7 +435,7 @@ sudo systemctl restart redis-server
 
 # Пароль приложения -> .env (в git не попадает)
 sudo sed -i '/^REDIS_/d' /opt/petproject/.env
-printf 'REDIS_ADDR=127.0.0.1:6379\nREDIS_PASSWORD=%s\n' "$APP_REDIS_PASS" \
+printf 'REDIS_ADDR=127.0.0.1:6379\nREDIS_USER=urlshortener\nREDIS_PASSWORD=%s\n' "$APP_REDIS_PASS" \
   | sudo tee -a /opt/petproject/.env >/dev/null
 ```
 
@@ -555,6 +555,7 @@ sudo install -o appsvc -g appsvc -m 0600 /dev/null /opt/petproject/.env
 sudo -u appsvc tee /opt/petproject/.env >/dev/null <<'ENV'
 DATABASE_URL=postgres://urlshortener:ЗАМЕНИТЬ@127.0.0.1:5432/urlshortener_db?sslmode=disable
 REDIS_ADDR=127.0.0.1:6379
+REDIS_USER=urlshortener
 REDIS_PASSWORD=ЗАМЕНИТЬ
 HTTP_ADDR=127.0.0.1:8000
 LOG_LEVEL=info
@@ -567,6 +568,7 @@ sudo chmod 600 /opt/petproject/.env
 |---|---|---|
 | `DATABASE_URL` | DSN для `pgxpool` | нет, обязательна |
 | `REDIS_ADDR` | `host:port` Redis | нет, обязательна |
+| `REDIS_USER` | имя ACL-пользователя | `urlshortener` |
 | `REDIS_PASSWORD` | пароль ACL-пользователя | нет, обязательна |
 | `HTTP_ADDR` | адрес прослушивания | `127.0.0.1:8000` |
 | `LOG_LEVEL` | `debug`/`info`/`warn`/`error` | `info` |

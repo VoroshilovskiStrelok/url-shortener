@@ -20,6 +20,8 @@ func TestLoadWithoutEnvFile(t *testing.T) {
 	require.Equal(t, "postgres://user:pass@127.0.0.1:5432/db", cfg.DatabaseURL)
 	require.Equal(t, "127.0.0.1:8000", cfg.HTTPAddr, "значение по умолчанию из тега env-default")
 	require.Equal(t, "info", cfg.LogLevel)
+	require.Equal(t, "urlshortener", cfg.RedisUser, "ACL-пользователь по умолчанию")
+	require.Equal(t, "127.0.0.1:6379", cfg.RedisAddr)
 }
 
 // Регрессия: нечитаемый .env в рабочем каталоге не должен ронять приложение.

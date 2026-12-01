@@ -27,9 +27,12 @@ type Cache struct {
 	log *slog.Logger
 }
 
-func New(addr, password string, db int, ttl time.Duration, log *slog.Logger) *Cache {
+func New(addr, username, password string, db int, ttl time.Duration, log *slog.Logger) *Cache {
 	rdb := redis.NewClient(&redis.Options{
-		Addr:         addr,
+		Addr: addr,
+		// Username обязателен при работе через ACL: только пара username+password
+		// превращается в AUTH <user> <pass>. Без него go-redis логинится как default.
+		Username:     username,
 		Password:     password,
 		DB:           db,
 		DialTimeout:  opTimeout,
