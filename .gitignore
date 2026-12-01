@@ -7,4 +7,4 @@ local.env
 storage/*.db
 storage/*.db-journal
 *.dump
-*.csv
+*.csvconfig/local.yaml
