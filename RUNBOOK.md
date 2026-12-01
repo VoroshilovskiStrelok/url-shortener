@@ -1027,9 +1027,14 @@ sudo /opt/petproject/app/deploy.sh /tmp/url-shortener
 `redis-server` и возвращает его обратно).
 
 ```bash
-sudo /opt/petproject/app/smoke-test.sh https://192.168.56.101
-sudo /opt/petproject/app/smoke-test.sh --with-cache https://192.168.56.101
+sudo /opt/petproject/app/smoke-test.sh --insecure https://192.168.56.101
+sudo /opt/petproject/app/smoke-test.sh --insecure --with-cache https://192.168.56.101
 ```
+
+> **`--insecure` обязателен для HTTPS на этом стенде.** Сертификат самоподписанный, и `curl`
+> без `-k` завершается с кодом 60 (`SSL certificate problem`), а `%{http_code}` при этом
+> пустой — вы увидите `000` на **всех** проверках, хотя сервис здоров. Флаг добавляет `-k`
+> ко всем запросам скрипта. Без `-k` имеет смысл только проверка через `http://`. 
 
 Что проверяет:
 
@@ -1103,6 +1108,8 @@ PostgreSQL, а не отвечать `5xx`.
 | `Command 'curl' not found` | На ВМ не установлен `curl` | `sudo apt install -y curl` (нужен для smoke-test и проверок) |
 | Часть путей отдаёт `404` сразу после `reload nginx` | Старые воркеры ещё обслуживают запросы на прежнем конфиге | подождать 1–2 с и повторить; `sudo nginx -T` покажет действующую конфигурацию |
 | HTTPS извне не отвечает (таймаут), но `curl -k https://127.0.0.1/...` на ВМ даёт `200` | Порт 443 закрыт файрволом: nginx слушает, но пакеты до него не доходят | `sudo ufw status numbered`; проверить снаружи `cat < /dev/null > /dev/tcp/<ip>/443`; добавить `sudo ufw allow 443/tcp` **с согласия владельца** |
+| `smoke-test.sh` показывает `000` на всех проверках, `curl` завершается с кодом 60 | Самоподписанный сертификат, а `curl` вызван без `-k` | запускать с `--insecure`; проверить вручную `curl -k https://...` |
+| `cp: cannot create regular file '…/url-shortener': Text file busy` | Попытка перезаписать **работающий** исполняемый файл: ядро запрещает запись в занятый inode | не `cp`, а атомарная замена `install` во временное имя + `mv`, как в `deploy.sh` |
 
 ## 14.2. Шпаргалка команд
 

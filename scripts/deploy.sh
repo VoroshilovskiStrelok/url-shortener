@@ -68,7 +68,8 @@ echo "== 5. Smoke-test =="
 if [[ "$NO_SMOKE" == "1" ]]; then
   echo "пропущен по флагу --no-smoke"
 else
-  "$APP_DIR/smoke-test.sh" "https://192.168.56.101"
+  # --insecure: сертификат стенда самоподписанный, без -k curl падает с кодом 60
+  "$APP_DIR/smoke-test.sh" --insecure "https://192.168.56.101"
 fi
 
 echo "== 6. Ротация бэкапов (оставляем 5) =="
