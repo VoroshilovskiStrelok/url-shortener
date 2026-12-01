@@ -1,3 +1,10 @@
 /bin/
 /vendor/
 .env
+
+# Локальная конфигурация и артефакты данных — не в git
+local.env
+storage/*.db
+storage/*.db-journal
+*.dump
+*.csv
