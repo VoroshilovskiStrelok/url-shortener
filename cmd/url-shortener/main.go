@@ -14,6 +14,7 @@ import (
 	"url-shortener/internal/http-server/handlers/health"
 	"url-shortener/internal/http-server/handlers/redirect"
 	"url-shortener/internal/http-server/handlers/remove"
+	"url-shortener/internal/http-server/handlers/root"
 	"url-shortener/internal/http-server/handlers/url/save"
 	"url-shortener/internal/lib/logger/handlers/slogpretty"
 	"url-shortener/internal/lib/logger/sl"
@@ -118,11 +119,9 @@ func run() error {
 
 	router.Get("/{alias}", redirect.New(log, urlService))
 
-	// Заглушка для корня: POST / обрабатывается выше, GET / без редиректа.
-	router.Get("/", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("url-shortener\n"))
-	})
+	// GET / — точка входа для браузера: статику отдаёт Nginx, приложение только
+	// перенаправляет. POST / по-прежнему создаёт ссылку (маршрут зарегистрирован выше).
+	router.Get("/", root.New())
 
 	srv := &http.Server{
 		Addr:         cfg.HTTPAddr,
