@@ -4,8 +4,8 @@
 
 # Локальная конфигурация и артефакты данных — не в git
 local.env
+config/local.yaml
 storage/*.db
 storage/*.db-journal
 *.dump
-*.csvconfig/local.yaml
-config/local.yaml
+*.csv
